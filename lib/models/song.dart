@@ -43,6 +43,18 @@ class Song {
     this.setVideoId,
   });
 
+  /// Resolves the best display artwork URL, falling back to standard YouTube thumbnail if missing.
+  String get bestThumbnailUrl {
+    final trimmed = thumbnailUrl.trim();
+    if (trimmed.isNotEmpty) {
+      return trimmed.startsWith('//') ? 'https:$trimmed' : trimmed;
+    }
+    if (source == 'youtube' && id.isNotEmpty) {
+      return 'https://i.ytimg.com/vi/$id/hqdefault.jpg';
+    }
+    return '';
+  }
+
   // Factory constructor to create a Song object from a standard JSON Map.
   // This is commonly used when reading saved songs from local storage or generic APIs.
   factory Song.fromJson(Map<String, dynamic> json) {

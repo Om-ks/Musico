@@ -308,8 +308,9 @@ class _AboutDrawerState extends State<_AboutDrawer> {
 
   @override
   Widget build(BuildContext context) {
-    // Watch AccountProvider so the drawer reacts immediately when user signs in or out.
+    // Watch AccountProvider and PlayerProvider so the drawer reacts immediately.
     final account = context.watch<AccountProvider>();
+    final player = context.watch<PlayerProvider>();
 
     return Drawer(
       backgroundColor: const Color(0xFF111118),
@@ -341,63 +342,178 @@ class _AboutDrawerState extends State<_AboutDrawer> {
                 ),
               ),
               const SizedBox(height: 22),
-              // --- "About" Accordion Tile ---
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(
-                  Icons.info_outline_rounded,
-                  color: Color(0xFFB06EF3),
-                ),
-                title: const Text(
-                  'About',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w800,
+              // --- Streaming Engine Toggle (Official Brave Mode vs Classic Unofficial API) ---
+              Container(
+                margin: const EdgeInsets.only(bottom: 12),
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.05),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: player.useOfficialEngine
+                        ? const Color(0xFF6EF3E9).withValues(alpha: 0.35)
+                        : const Color(0xFFB06EF3).withValues(alpha: 0.35),
                   ),
                 ),
-                // Toggle 'about' section open or closed
-                onTap: () => setState(() => _openSection = _openSection == 'about' ? null : 'about'),
-              ),
-              if (_openSection == 'about')
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
-                  child: Text(
-                    'Musico is a music player built for fast music search and playback, pitch, speed, bass and reverb controls, synced lyrics, a DJ-style vinyl disc, playlists, and downloads.',
-                    style: TextStyle(
-                      color: Colors.white.withValues(alpha: 0.68),
-                      fontSize: 14,
-                      height: 1.5,
+                child: Row(
+                  children: [
+                    Icon(
+                      player.useOfficialEngine
+                          ? Icons.shield_rounded
+                          : Icons.bolt_rounded,
+                      color: player.useOfficialEngine
+                          ? const Color(0xFF6EF3E9)
+                          : const Color(0xFFB06EF3),
+                      size: 20,
                     ),
-                  ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            player.useOfficialEngine
+                                ? 'YT Stream'
+                                : 'Unofficial Stream',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w800,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            player.useOfficialEngine
+                                ? 'YouTube stream (Default)'
+                                : 'Unofficial direct extractor',
+                            style: TextStyle(
+                              color: Colors.white.withValues(alpha: 0.56),
+                              fontSize: 11,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Switch.adaptive(
+                      value: player.useOfficialEngine,
+                      activeThumbColor: const Color(0xFF6EF3E9),
+                      onChanged: (v) => player.setUseOfficialEngine(v),
+                    ),
+                  ],
                 ),
-              // --- "Tips" Accordion Tile ---
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                leading: const Icon(
-                  Icons.lightbulb_outline_rounded,
-                  color: Color(0xFF6EF3E9),
-                ),
-                title: const Text(
-                  'Tips',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-                // Toggle 'tips' section open or closed
-                onTap: () => setState(() => _openSection = _openSection == 'tips' ? null : 'tips'),
               ),
-              if (_openSection == 'tips')
-                Text(
-                  'Long press a song to add it to a playlist. Download inside the player first, then use the save button to copy it to device Downloads. Use Applied Effects to export the current speed, bass, reverb, and pitch settings.',
-                  style: TextStyle(
-                    color: Colors.white.withValues(alpha: 0.68),
-                    fontSize: 14,
-                    height: 1.5,
+              // Scrollable upper settings/info block so small screens never overflow when accordions open
+              Expanded(
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      // --- "About" Accordion Tile ---
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(
+                          Icons.info_outline_rounded,
+                          color: Color(0xFFB06EF3),
+                        ),
+                        title: const Text(
+                          'About',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        // Toggle 'about' section open or closed
+                        onTap: () => setState(() => _openSection = _openSection == 'about' ? null : 'about'),
+                      ),
+                      if (_openSection == 'about')
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 10),
+                          child: Text(
+                            'Musico is a music player built for fast music search and playback, pitch, speed, bass and reverb controls, synced lyrics, a DJ-style vinyl disc, playlists, and downloads.',
+                            style: TextStyle(
+                              color: Colors.white.withValues(alpha: 0.68),
+                              fontSize: 14,
+                              height: 1.5,
+                            ),
+                          ),
+                        ),
+                      // --- "Tips" Accordion Tile ---
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(
+                          Icons.lightbulb_outline_rounded,
+                          color: Color(0xFF6EF3E9),
+                        ),
+                        title: const Text(
+                          'Tips',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        // Toggle 'tips' section open or closed
+                        onTap: () => setState(() => _openSection = _openSection == 'tips' ? null : 'tips'),
+                      ),
+                      if (_openSection == 'tips')
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 12),
+                          child: Text(
+                            'Long press or tap the menu button on any song to queue, play next, add to playlist, or download. Use Applied Effects when exporting to bake your speed, bass, reverb, and pitch settings into the saved track.',
+                            style: TextStyle(
+                              color: Colors.white.withValues(alpha: 0.68),
+                              fontSize: 14,
+                              height: 1.5,
+                            ),
+                          ),
+                        ),
+                      const SizedBox(height: 8),
+                      // --- "Updates & APK (GitHub)" Link Button ---
+                      SizedBox(
+                        width: double.infinity,
+                        child: OutlinedButton.icon(
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: const Color(0xFF6EF3E9),
+                            backgroundColor: const Color(0xFF6EF3E9).withValues(alpha: 0.08),
+                            side: BorderSide(
+                              color: const Color(0xFF6EF3E9).withValues(alpha: 0.35),
+                            ),
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                          ),
+                          icon: const Icon(Icons.open_in_new_rounded, size: 18),
+                          label: const Text(
+                            'Visit GitHub Repo',
+                            style: TextStyle(
+                              fontWeight: FontWeight.w800,
+                              fontSize: 12.5,
+                            ),
+                          ),
+                          onPressed: () async {
+                            const url = 'https://github.com/Om-ks/Musico';
+                            try {
+                              await const MethodChannel('musico/device_files')
+                                  .invokeMethod<bool>('openUrl', {'url': url});
+                            } catch (_) {
+                              await Clipboard.setData(const ClipboardData(text: url));
+                              if (context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('GitHub link copied: $url'),
+                                    backgroundColor: Color(0xFF141420),
+                                  ),
+                                );
+                              }
+                            }
+                          },
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-              // Spacer pushes the account panel to the bottom of the drawer
-              const Spacer(),
+              ),
+              const SizedBox(height: 12),
               // Account authentication & session management panel
               _AccountPanel(account: account),
             ],

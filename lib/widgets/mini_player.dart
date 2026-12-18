@@ -27,11 +27,13 @@ class MiniPlayer extends StatelessWidget {
             : 0.0;
         final isUnknown = provider.duration.inSeconds <= 0;
         // Dynamic subtitle indicating buffering state, error recovery, or track artist.
-        final subtitle = provider.isLoading
-            ? 'Loading audio...'
-            : provider.error == PlayerError.none
-                ? song.artist
-                : 'Trying another playable source';
+        final subtitle = provider.waitingForNetwork
+            ? 'Waiting for internet connection...'
+            : provider.isLoading
+                ? 'Loading audio...'
+                : provider.error == PlayerError.none
+                    ? song.artist
+                    : 'Trying another playable source';
 
         return GestureDetector(
           // Tapping anywhere on the mini-player slides up the full-screen player modal.
@@ -73,9 +75,9 @@ class MiniPlayer extends StatelessWidget {
                       // Song album artwork / thumbnail with rounded corners.
                       ClipRRect(
                         borderRadius: BorderRadius.circular(8),
-                        child: song.thumbnailUrl.isNotEmpty
+                        child: song.bestThumbnailUrl.isNotEmpty
                             ? CachedNetworkImage(
-                                imageUrl: song.thumbnailUrl,
+                                imageUrl: song.bestThumbnailUrl,
                                 width: 42,
                                 height: 42,
                                 fit: BoxFit.cover,

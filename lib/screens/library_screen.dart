@@ -254,6 +254,7 @@ class _LibraryScreenState extends State<LibraryScreen>
         onTap: () =>
             context.read<PlayerProvider>().playSong(songs[i], playlist: songs),
         // Allows removing the song from YouTube Music likes if signed in
+        removeLabel: 'Remove from Liked',
         onRemove: () async {
           final account = context.read<AccountProvider>();
           if (account.hasLiveSession && account.youtubeAuthorized) {
@@ -286,6 +287,7 @@ class _LibraryScreenState extends State<LibraryScreen>
         onTap: () =>
             context.read<PlayerProvider>().playSong(songs[i], playlist: songs),
         // Removing a song clears it from local playback history
+        removeLabel: 'Remove from history',
         onRemove: () async {
           await context.read<PlayerProvider>().removeFromRecentlyPlayed(songs[i]);
           _loadRecent();
@@ -315,8 +317,8 @@ class _LibraryScreenState extends State<LibraryScreen>
         onTap: () => context
             .read<PlayerProvider>()
             .playSong(_downloads[i], playlist: _downloads),
-        // Long pressing prompts or triggers deleting the offline download
-        onLongPress: () async {
+        removeLabel: 'Remove offline copy',
+        onRemove: () async {
           await context.read<PlayerProvider>().removeDownload(_downloads[i]);
           _load();
         },

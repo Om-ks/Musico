@@ -52,6 +52,7 @@ kotlin {
 }
 
 dependencies {
+    implementation("androidx.webkit:webkit:1.12.0")
     implementation("com.antonkarpenko:ffmpeg-kit-min-gpl:2.1.0")
 }
 

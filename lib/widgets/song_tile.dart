@@ -23,6 +23,15 @@ class SongTile extends StatelessWidget {
   // Optional callback to remove the song from a playlist or history list.
   final VoidCallback? onRemove;
 
+  // Optional label shown inside the context menu for the remove action.
+  final String removeLabel;
+
+  // Optional extra action button rendered before the 3-dot menu (e.g. '+' add to playlist).
+  final Widget? trailingAction;
+
+  // Optional override for tapping the 3-dot context menu button.
+  final VoidCallback? onMorePressed;
+
   // Constructor requiring the song data and tap callback.
   const SongTile({
     super.key,
@@ -31,11 +40,14 @@ class SongTile extends StatelessWidget {
     this.index,
     this.onLongPress,
     this.onRemove,
+    this.removeLabel = 'Remove from this list',
+    this.trailingAction,
+    this.onMorePressed,
   });
 
   // Converts duration in total seconds into a user-friendly string (e.g., "3:45" or "1:05:20").
   String _formatSeconds(int totalSeconds) {
-    if (totalSeconds <= 0) return '0:00';
+    if (totalSeconds <= 0) return '';
     final int hours = totalSeconds ~/ 3600;
     final int minutes = (totalSeconds % 3600) ~/ 60;
     final int seconds = totalSeconds % 60;
@@ -60,9 +72,14 @@ class SongTile extends StatelessWidget {
             playback.currentSongSource == song.source;
         return ListTile(
           onTap: onTap,
-          onLongPress:
-              onLongPress ?? () => showSongContextMenu(context, song),
-          contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+          onLongPress: onLongPress ??
+              () => showSongContextMenu(
+                    context,
+                    song,
+                    onRemove: onRemove,
+                    removeLabel: removeLabel,
+                  ),
+          contentPadding: const EdgeInsets.only(left: 16, right: 6, top: 4, bottom: 4),
           leading: _thumbnail(isCurrent, playback.isPlaying),
           title: Text(
             song.title,
@@ -84,7 +101,7 @@ class SongTile extends StatelessWidget {
               fontSize: 12,
             ),
           ),
-          // Trailing widget showing favorite heart, track duration, and optional delete button.
+          // Trailing widget showing favorite heart, track duration, optional action, and 3-dot menu.
           trailing: Selector<AccountProvider, bool>(
             selector: (_, account) => account.library.likedSongs.any((s) => s.id == song.id),
             builder: (_, isLiked, __) {
@@ -95,27 +112,35 @@ class SongTile extends StatelessWidget {
                   if (isLiked)
                     const Padding(
                       padding: EdgeInsets.only(right: 6),
-                      child: Icon(Icons.favorite, color: Color(0xFFB06EF3), size: 16),
+                      child: Icon(Icons.favorite, color: Color(0xFFB06EF3), size: 15),
                     ),
                   // Track duration.
-                  Text(
-                    _formatSeconds(song.duration),
-                    style: const TextStyle(
-                      color: Colors.white54,
-                      fontSize: 12,
-                    ),
-                  ),
-                  // Optional close/remove button.
-                  if (onRemove != null)
+                  if (song.duration > 0)
                     Padding(
-                      padding: const EdgeInsets.only(left: 8),
-                      child: IconButton(
-                        icon: const Icon(Icons.close, color: Colors.white38, size: 20),
-                        onPressed: onRemove,
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(),
+                      padding: const EdgeInsets.only(right: 2),
+                      child: Text(
+                        _formatSeconds(song.duration),
+                        style: const TextStyle(
+                          color: Colors.white54,
+                          fontSize: 12,
+                        ),
                       ),
                     ),
+                  if (trailingAction != null) trailingAction!,
+                  IconButton(
+                    icon: const Icon(Icons.more_vert_rounded, color: Colors.white60, size: 20),
+                    tooltip: 'More options',
+                    onPressed: onMorePressed ??
+                        onLongPress ??
+                        () => showSongContextMenu(
+                              context,
+                              song,
+                              onRemove: onRemove,
+                              removeLabel: removeLabel,
+                            ),
+                    padding: const EdgeInsets.all(6),
+                    constraints: const BoxConstraints(),
+                  ),
                 ],
               );
             },
@@ -133,9 +158,9 @@ class SongTile extends StatelessWidget {
         // Rounded track thumbnail loaded from network.
         ClipRRect(
           borderRadius: BorderRadius.circular(8),
-          child: song.thumbnailUrl.isNotEmpty
+          child: song.bestThumbnailUrl.isNotEmpty
               ? CachedNetworkImage(
-                  imageUrl: song.thumbnailUrl,
+                  imageUrl: song.bestThumbnailUrl,
                   width: 48,
                   height: 48,
                   fit: BoxFit.cover,

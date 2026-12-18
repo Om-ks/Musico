@@ -33,6 +33,8 @@ dependencies:
   crypto: ^3.0.7
   marquee: ^2.3.0
   share_plus: ^10.1.0
+  sqflite: ^2.4.6
+  path: ^1.9.1
 dev_dependencies:
   flutter_test:
     sdk: flutter

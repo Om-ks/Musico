@@ -1004,9 +1004,9 @@ class _PlayerScreenState extends State<PlayerScreen>
                               ),
                               // Circular song album cover thumbnail in center of vinyl
                               child: ClipOval(
-                                child: song.thumbnailUrl.isNotEmpty
+                                child: song.bestThumbnailUrl.isNotEmpty
                                   ? CachedNetworkImage(
-                                      imageUrl: song.thumbnailUrl,
+                                      imageUrl: song.bestThumbnailUrl,
                                       width: 120,
                                       height: 120,
                                       fit: BoxFit.cover,
@@ -1094,11 +1094,13 @@ class _PlayerScreenState extends State<PlayerScreen>
   // stream origin badge (e.g. YouTube vs JioSaavn), and shuffle / repeat mode buttons.
   Widget _songInfo(Song song, PlayerProvider provider) {
     // Current streaming status label
-    final status = provider.isLoading
-        ? 'Preparing audio...'
-        : provider.error == PlayerError.none
-            ? _sourceLabel(song.source)
-            : 'Looking for a playable stream...';
+    final status = provider.waitingForNetwork
+        ? 'Waiting for internet connection...'
+        : provider.isLoading
+            ? 'Preparing audio...'
+            : provider.error == PlayerError.none
+                ? _sourceLabel(song, provider)
+                : 'Looking for a playable stream...';
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 32),
@@ -1132,20 +1134,57 @@ class _PlayerScreenState extends State<PlayerScreen>
                   ),
                 ),
                 const SizedBox(height: 4),
-                // Animated badge displaying the audio stream source or loading/error status
-                AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 180),
-                  child: Text(
-                    status,
-                    key: ValueKey(status),
-                    style: TextStyle(
-                      color: provider.error == PlayerError.none
-                          ? Colors.white.withValues(alpha: 0.34)
-                          : const Color(0xFFFF8A80),
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
+                // Animated badge displaying the audio stream source & quick Official/Classic engine toggle
+                Row(
+                  children: [
+                    Flexible(
+                      child: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 180),
+                        child: Text(
+                          status,
+                          key: ValueKey(status),
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: provider.error == PlayerError.none
+                                ? Colors.white.withValues(alpha: 0.38)
+                                : const Color(0xFFFF8A80),
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
+                    const SizedBox(width: 8),
+                    GestureDetector(
+                      onTap: () => provider
+                          .setUseOfficialEngine(!provider.useOfficialEngine),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: provider.useOfficialEngine
+                              ? const Color(0xFF6EF3E9).withValues(alpha: 0.14)
+                              : const Color(0xFFB06EF3).withValues(alpha: 0.16),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: provider.useOfficialEngine
+                                ? const Color(0xFF6EF3E9).withValues(alpha: 0.45)
+                                : const Color(0xFFB06EF3).withValues(alpha: 0.45),
+                          ),
+                        ),
+                        child: Text(
+                          provider.useOfficialEngine ? 'YT' : 'Unofficial',
+                          style: TextStyle(
+                            color: provider.useOfficialEngine
+                                ? const Color(0xFF6EF3E9)
+                                : const Color(0xFFB06EF3),
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -1187,10 +1226,16 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   // Returns user-friendly text describing where the audio is currently playing from.
-  String _sourceLabel(String source) {
-    if (source == 'youtube') return 'Online audio';
-    if (source == 'saavn') return 'Fallback audio';
-    return source;
+  String _sourceLabel(Song song, PlayerProvider provider) {
+    if (provider.isDownloaded(song) && !provider.isUsingOfficialWebEngine) {
+      return 'Offline audio';
+    }
+    if (provider.useOfficialEngine && song.source == 'youtube') {
+      return 'YT Stream';
+    }
+    if (song.source == 'youtube') return 'Unofficial Stream';
+    if (song.source == 'saavn') return 'Fallback audio';
+    return song.source;
   }
 
   // ── Progress Bar ──────────────────────────────────────────────────────────

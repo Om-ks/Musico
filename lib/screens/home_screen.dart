@@ -8,7 +8,7 @@ import '../services/api_service.dart';
 import '../services/storage_service.dart';
 import '../providers/player_provider.dart';
 import '../providers/account_provider.dart';
-import '../widgets/add_to_playlist_sheet.dart';
+import '../widgets/song_context_menu.dart';
 import 'playlist_detail_screen.dart';
 
 // HomeScreen is the main landing screen of the app.
@@ -302,7 +302,7 @@ class _HomeScreenState extends State<HomeScreen> {
           if (item is Song) {
             title = item.title;
             subtitle = item.artist;
-            thumb = item.thumbnailUrl;
+            thumb = item.bestThumbnailUrl;
           } else if (item is MusicPlaylist) {
             title = item.title;
             subtitle = item.owner;
@@ -310,10 +310,10 @@ class _HomeScreenState extends State<HomeScreen> {
           }
 
           return GestureDetector(
-            // Long pressing a song opens the "Add to Playlist" bottom sheet
+            // Long pressing a song opens the full YouTube-style song menu
             onLongPress: () {
               if (item is Song) {
-                showAddToPlaylistSheet(context, item);
+                showSongContextMenu(context, item);
               }
             },
             // Tapping plays the song or opens the playlist details page
@@ -345,19 +345,37 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
                 const SizedBox(height: 6),
-                // Title text (single line, elided if too long)
-                Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
-                ),
-                // Subtitle (artist or playlist owner)
-                Text(
-                  subtitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: Colors.white.withOpacity(0.6), fontSize: 11),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
+                          ),
+                          Text(
+                            subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(color: Colors.white.withOpacity(0.6), fontSize: 11),
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (item is Song)
+                      InkWell(
+                        borderRadius: BorderRadius.circular(14),
+                        onTap: () => showSongContextMenu(context, item),
+                        child: const Padding(
+                          padding: EdgeInsets.all(2),
+                          child: Icon(Icons.more_vert_rounded, color: Colors.white60, size: 17),
+                        ),
+                      ),
+                  ],
                 ),
               ],
             ),
@@ -393,7 +411,7 @@ class _HomeScreenState extends State<HomeScreen> {
           if (item is Song) {
             title = item.title;
             subtitle = item.artist;
-            thumb = item.thumbnailUrl;
+            thumb = item.bestThumbnailUrl;
           } else if (item is MusicPlaylist) {
             title = item.title;
             subtitle = item.owner;
@@ -401,10 +419,10 @@ class _HomeScreenState extends State<HomeScreen> {
           }
           
           return GestureDetector(
-            // Long press on a song opens the option to add it to a playlist
+            // Long press on a song opens the full YouTube-style context menu
             onLongPress: () {
               if (item is Song) {
-                showAddToPlaylistSheet(context, item);
+                showSongContextMenu(context, item);
               }
             },
             // Tapping plays the song and queues the sibling songs in this section
@@ -467,6 +485,14 @@ class _HomeScreenState extends State<HomeScreen> {
                     ],
                   ),
                 ),
+                if (item is Song)
+                  IconButton(
+                    icon: const Icon(Icons.more_vert_rounded, color: Colors.white54, size: 20),
+                    tooltip: 'More options',
+                    onPressed: () => showSongContextMenu(context, item),
+                    padding: const EdgeInsets.all(4),
+                    constraints: const BoxConstraints(),
+                  ),
               ],
             ),
           );
@@ -494,7 +520,7 @@ class _HomeScreenState extends State<HomeScreen> {
           if (item is Song) {
             title = item.title;
             owner = item.artist;
-            thumb = item.thumbnailUrl;
+            thumb = item.bestThumbnailUrl;
           } else if (item is MusicPlaylist) {
             title = item.title;
             owner = item.owner;
@@ -502,6 +528,11 @@ class _HomeScreenState extends State<HomeScreen> {
           }
 
           return GestureDetector(
+            onLongPress: () {
+              if (item is Song) {
+                showSongContextMenu(context, item);
+              }
+            },
             // Tapping a song plays it; tapping a playlist navigates to its detail screen.
             onTap: () {
               if (item is Song) {
@@ -535,26 +566,44 @@ class _HomeScreenState extends State<HomeScreen> {
                         : _playlistDefaultArt(),
                   ),
                   const SizedBox(height: 8),
-                  // Playlist title
-                  Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w800,
-                    ),
-                  ),
-                  // Playlist curator / owner
-                  Text(
-                    owner,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: Colors.white.withValues(alpha: 0.5),
-                      fontSize: 11,
-                    ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                            Text(
+                              owner,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: Colors.white.withValues(alpha: 0.5),
+                                fontSize: 11,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (item is Song)
+                        InkWell(
+                          borderRadius: BorderRadius.circular(14),
+                          onTap: () => showSongContextMenu(context, item),
+                          child: const Padding(
+                            padding: EdgeInsets.all(2),
+                            child: Icon(Icons.more_vert_rounded, color: Colors.white60, size: 17),
+                          ),
+                        ),
+                    ],
                   ),
                 ],
               ),

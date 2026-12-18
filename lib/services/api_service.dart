@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:dart_ytmusic_api/dart_ytmusic_api.dart' as ytm;
 import 'package:flutter/foundation.dart';
@@ -9,6 +10,7 @@ import 'package:yt_flutter_musicapi/yt_flutter_musicapi.dart';
 
 import '../models/music_playlist.dart';
 import '../models/song.dart';
+import 'youtube_account_service.dart';
 
 // Represents a single horizontal shelf or section on the home screen
 // (for example: "Trending Hits", "Chill Beats", or "Because You Listened To...").
@@ -110,16 +112,23 @@ class ApiService {
   static Future<void>? _ytInitFuture;
 
   // Searches for songs matching a user query across YouTube Music and YouTube video sources.
-  // Results are ranked using a relevance scoring system to place the best matches first.
-  static Future<List<Song>> search(String query, {int limit = 25}) async {
+  // Results preserve YouTube Music's relevance ordering while resolving typos and rich metadata.
+  static Future<List<Song>> search(
+    String query, {
+    int limit = 25,
+    Map<String, String>? authHeaders,
+  }) async {
     // Remove leading and trailing whitespace from the user search query.
     final cleanQuery = query.trim();
     // Return an empty list immediately if the search query is blank.
     if (cleanQuery.isEmpty) return [];
 
-    // Perform the multi-source YouTube search.
-    final youtube = await _ytSearch(cleanQuery, limit: limit);
-    // Sort and rank songs according to title/artist match relevance, then limit the result count.
+    // Perform the YouTube Music search (personalized when authHeaders are provided).
+    final youtube = await _ytSearch(
+      cleanQuery,
+      limit: limit,
+      authHeaders: authHeaders,
+    );
     return _rankSongsForQuery(cleanQuery, youtube).take(limit).toList();
   }
 
@@ -219,10 +228,11 @@ class ApiService {
   static Future<List<Song>> searchYoutubeMusic(
     String query, {
     int limit = 20,
+    Map<String, String>? authHeaders,
   }) {
     final cleanQuery = query.trim();
     if (cleanQuery.isEmpty) return Future.value([]);
-    return _ytSearch(cleanQuery, limit: limit);
+    return _ytSearch(cleanQuery, limit: limit, authHeaders: authHeaders);
   }
 
   // Searches YouTube Music specifically for playlists matching the search term.
@@ -356,6 +366,55 @@ class ApiService {
     }
   }
 
+  /// Fetches similar / suggested songs tailored to a playlist's existing tracks or title.
+  static Future<List<Song>> getSuggestedSongs({
+    required List<Song> seedSongs,
+    String playlistTitle = '',
+    Set<String> excludeIds = const {},
+    int limit = 18,
+    int refreshSeed = 0,
+  }) async {
+    final queries = <String>[];
+    if (seedSongs.isNotEmpty) {
+      // Rotate through distinct seed songs on refresh so suggestions stay fresh.
+      final total = seedSongs.length;
+      final offsets = [
+        refreshSeed % total,
+        (refreshSeed + math.max<int>(1, total ~/ 3)) % total,
+        (refreshSeed + math.max<int>(2, (2 * total) ~/ 3)) % total,
+      ];
+      for (final idx in offsets) {
+        final s = seedSongs[idx];
+        final artist = s.artist.trim();
+        final title = s.title.trim();
+        final q = artist.isNotEmpty &&
+                artist.toLowerCase() != 'unknown artist' &&
+                artist.toLowerCase() != 'youtube music'
+            ? (refreshSeed % 2 == 0 ? '$artist top songs' : '$title $artist similar')
+            : '$title song';
+        if (!queries.contains(q)) queries.add(q);
+      }
+    }
+    if (queries.isEmpty && playlistTitle.trim().isNotEmpty) {
+      queries.add('${playlistTitle.trim()} mix');
+    }
+    if (queries.isEmpty) {
+      queries.add('trending top hits music');
+    }
+
+    final batches = await Future.wait(
+      queries.take(3).map((q) => searchYoutubeMusic(q, limit: 12)),
+    );
+    final combined = <Song>[];
+    for (final batch in batches) {
+      for (final song in batch) {
+        if (excludeIds.contains(song.id)) continue;
+        combined.add(song);
+      }
+    }
+    return _uniqueSongs(combined).take(limit).toList();
+  }
+
   // Generates different playlist ID variations (raw, with 'VL' prefix, without 'VL' prefix)
   // because YouTube Music and YouTube endpoints expect different formatting.
   static List<String> _playlistIdCandidates(String playlistId) {
@@ -437,32 +496,76 @@ class ApiService {
   // - YTMusic mixed search
   // - YouTube web video search
   // Deduplicates results and filters out non-music videos.
-  static Future<List<Song>> _ytSearch(String query,
-      {required int limit}) async {
+  static Future<List<Song>> _ytSearch(
+    String query, {
+    required int limit,
+    Map<String, String>? authHeaders,
+  }) async {
     try {
       await _ensureYtInitialized();
 
-      // Run multiple search queries concurrently to aggregate comprehensive results.
-      final batches = await Future.wait<List<Song>>([
-        _safeYtList<ytm.SongDetailed>(
-          'YTMusic song search',
-          () => _ytMusic.searchSongs(query),
-        ).then((results) => results.map(_songFromYtMusic).toList()),
-        _safeYtList<ytm.VideoDetailed>(
-          'YTMusic video search',
-          () => _ytMusic.searchVideos(query),
-        ).then((results) => results.map(_songFromYtVideo).toList()),
-        _safeYtList<ytm.SearchResult>(
-          'YTMusic mixed search',
-          () => _ytMusic.search(query),
-        ).then((results) =>
-            results.map(_songFromYtSearchResult).whereType<Song>().toList()),
-        _youtubeVideoSearch(query, limit: limit < 25 ? limit : 25),
+      const songsFilterParams = 'Eg-KAQwIARAAGAAgACgAMABqChAEEAMQCRAFEAo%3D';
+      final accountService = YoutubeAccountService();
+
+      // Fetch YouTube Music's unfiltered feed (includes Top Result card), Songs tab,
+      // and regular YouTube search in parallel so tracks missing from regional YTM tabs
+      // (e.g. Radiohead - All I Need) are still found reliably.
+      final primaryBatches = await Future.wait<dynamic>([
+        accountService.searchMusic(
+          authHeaders,
+          query,
+          params: null,
+          limit: limit,
+        ),
+        accountService.searchMusic(
+          authHeaders,
+          query,
+          params: songsFilterParams,
+          limit: limit,
+        ),
+        _youtubeVideoSearch(query, limit: limit < 12 ? limit : 12),
       ]);
-      final songs = _uniqueSongs(batches.expand((batch) => batch))
-          .where((song) => song.id.isNotEmpty)
-          .where(_isLikelyMusic)
+
+      final allTab = primaryBatches[0] as List<Song>;
+      final songsTab = primaryBatches[1] as List<Song>;
+      final webVideos = (primaryBatches[2] as List<Song>).where(_isLikelyMusic).toList();
+
+      // Interleave allTab and songsTab so neither tab buries the other's top hits,
+      // then append YouTube web music tracks.
+      final orderedCandidates = <Song>[];
+      final maxLen = math.max(allTab.length, songsTab.length);
+      for (var i = 0; i < maxLen; i++) {
+        if (i < allTab.length) orderedCandidates.add(allTab[i]);
+        if (i < songsTab.length) orderedCandidates.add(songsTab[i]);
+      }
+      orderedCandidates.addAll(webVideos);
+
+      var songs = _mergeAndEnrichSongs(orderedCandidates)
+          .where((song) => song.id.isEmpty == false)
           .toList();
+
+      // Fallback to dart_ytmusic_api if direct searches yielded fewer than 8 tracks.
+      if (songs.length < 8) {
+        final fallbackBatches = await Future.wait<List<Song>>([
+          _safeYtList<ytm.SongDetailed>(
+            'YTMusic song search',
+            () => _ytMusic.searchSongs(query),
+          ).then((results) => results.map(_songFromYtMusic).toList()),
+          _safeYtList<ytm.SearchResult>(
+            'YTMusic mixed search',
+            () => _ytMusic.search(query),
+          ).then((results) =>
+              results.map(_songFromYtSearchResult).whereType<Song>().toList()),
+          _safeYtList<ytm.VideoDetailed>(
+            'YTMusic video search',
+            () => _ytMusic.searchVideos(query),
+          ).then((results) => results.map(_songFromYtVideo).toList()),
+        ]);
+        songs = _mergeAndEnrichSongs([
+          ...songs,
+          ...fallbackBatches.expand((batch) => batch),
+        ]).where((song) => song.id.isNotEmpty).toList();
+      }
 
       debugPrint('YTMusic search "$query" returned ${songs.length} songs.');
       // Pre-warm the stream cache for top items to ensure fast click-to-play latency.
@@ -472,6 +575,59 @@ class ApiService {
       debugPrint('YTMusic search failed for "$query": $e');
       return [];
     }
+  }
+
+  /// Deduplicates songs by ID/title+artist while filling in missing duration,
+  /// album, or artist metadata from secondary occurrences of the same track.
+  static List<Song> _mergeAndEnrichSongs(Iterable<Song> rawSongs) {
+    final result = <Song>[];
+    final byIdIndex = <String, int>{};
+
+    for (final incoming in rawSongs) {
+      if (incoming.id.isEmpty) continue;
+      final existingIdx = byIdIndex[incoming.id];
+      if (existingIdx == null) {
+        byIdIndex[incoming.id] = result.length;
+        result.add(incoming);
+      } else {
+        final cur = result[existingIdx];
+        final betterDuration =
+            cur.duration > 0 ? cur.duration : incoming.duration;
+        final curArtistMissing =
+            cur.artist.trim().isEmpty || cur.artist == 'Unknown Artist';
+        final betterArtist = (!curArtistMissing || incoming.artist.isEmpty)
+            ? cur.artist
+            : incoming.artist;
+        final curAlbumGeneric = cur.album.trim().isEmpty ||
+            cur.album == 'Music Video' ||
+            cur.album == 'Online Video' ||
+            cur.album == cur.title;
+        final incomingAlbumGeneric = incoming.album.trim().isEmpty ||
+            incoming.album == 'Music Video' ||
+            incoming.album == 'Online Video' ||
+            incoming.album == incoming.title;
+        final betterAlbum =
+            (curAlbumGeneric && !incomingAlbumGeneric) ? incoming.album : cur.album;
+        final betterThumb =
+            cur.thumbnailUrl.isNotEmpty ? cur.thumbnailUrl : incoming.thumbnailUrl;
+
+        if (betterDuration != cur.duration ||
+            betterArtist != cur.artist ||
+            betterAlbum != cur.album ||
+            betterThumb != cur.thumbnailUrl) {
+          result[existingIdx] = Song(
+            id: cur.id,
+            title: cur.title,
+            artist: betterArtist,
+            album: betterAlbum,
+            duration: betterDuration,
+            thumbnailUrl: betterThumb,
+            source: cur.source,
+          );
+        }
+      }
+    }
+    return result;
   }
 
   // Heuristic filter to determine if a video result is genuinely musical content
@@ -633,7 +789,7 @@ class ApiService {
   }) async {
     try {
       final results =
-          await _youtube.search.search('$query music').timeout(_networkTimeout);
+          await _youtube.search.search(query).timeout(_networkTimeout);
 
       return results
           .where((video) => !video.isLive && video.duration != null)
@@ -662,6 +818,15 @@ class ApiService {
       artist = _cleanText(music.artist, fallback: artist);
       album = _cleanText(music.album, fallback: album);
       thumbnailUrl = music.image?.toString() ?? thumbnailUrl;
+    }
+
+    if (video.engagement.viewCount > 0) {
+      final existing =
+          YoutubeAccountService.lastSearchPopularity[video.id.value] ?? 0;
+      if (video.engagement.viewCount > existing) {
+        YoutubeAccountService.lastSearchPopularity[video.id.value] =
+            video.engagement.viewCount;
+      }
     }
 
     return Song(
@@ -879,82 +1044,221 @@ class ApiService {
     return unique;
   }
 
-  // Sorts search results so the most relevant tracks appear at the top.
-  // Uses _songSearchScore and breaks ties using track duration.
+  // Sorts search results so genuine popular tracks and exact matches appear at the top,
+  // while low-play knockoff covers and unsolicited remixes are pushed down.
   static List<Song> _rankSongsForQuery(String query, Iterable<Song> songs) {
-    final ranked = _uniqueSongs(songs).toList();
-    ranked.sort((a, b) {
-      final scoreB = _songSearchScore(query, b);
-      final scoreA = _songSearchScore(query, a);
-      final scoreCompare = scoreB.compareTo(scoreA);
-      if (scoreCompare != 0) return scoreCompare;
-      return b.duration.compareTo(a.duration);
+    final unique = _mergeAndEnrichSongs(songs);
+    if (unique.isEmpty) return [];
+
+    // Identify the primary artist of the highest-popularity matching track so
+    // related official songs by that artist outrank random low-play cover uploads.
+    String primaryArtist = '';
+    var bestArtistSignal = -1.0;
+    final qNorm = _normaliseSearchText(query);
+    for (final song in unique) {
+      final plays = YoutubeAccountService.lastSearchPopularity[song.id] ?? 0;
+      final titleNorm = _normaliseSearchText(_stripTitleDecorations(song.title));
+      final artistNorm = _normaliseSearchText(song.artist);
+      if (artistNorm.isEmpty || artistNorm == 'unknown artist') continue;
+      final matchesTitle = titleNorm == qNorm ||
+          titleNorm.startsWith(qNorm) ||
+          titleNorm.contains(qNorm) ||
+          artistNorm.contains(qNorm);
+      if (!matchesTitle) continue;
+      final signal = plays > 0 ? math.log(plays + 1) / math.ln10 : 3.0;
+      if (signal > bestArtistSignal) {
+        bestArtistSignal = signal;
+        primaryArtist = artistNorm;
+      }
+    }
+
+    final entries = <({Song song, int index, double score})>[];
+    for (var i = 0; i < unique.length; i++) {
+      final song = unique[i];
+      final score = _songSearchScore(
+        query,
+        song,
+        apiIndex: i,
+        primaryArtist: primaryArtist,
+      );
+      entries.add((song: song, index: i, score: score));
+    }
+    entries.sort((a, b) {
+      final cmp = b.score.compareTo(a.score);
+      if (cmp != 0) return cmp;
+      return a.index.compareTo(b.index);
     });
-    return ranked;
+    return entries.map((e) => e.song).toList();
   }
 
-  // Calculates a numerical relevance score between a search query and a song.
-  // Higher scores indicate better matches.
-  static double _songSearchScore(String query, Song song) {
-    final q = _normaliseWords(query);
-    final title = _normaliseWords(song.title);
-    final artist = _normaliseWords(song.artist);
-    final album = _normaliseWords(song.album);
+  // Computes a blended ranking score combining YouTube Music API order, play/view
+  // popularity, query/artist match, and strong penalties for knockoffs & spam variants.
+  static double _songSearchScore(
+    String query,
+    Song song, {
+    int apiIndex = 0,
+    String primaryArtist = '',
+  }) {
+    final q = _normaliseSearchText(query);
+    final qCompact = q.replaceAll(' ', '');
+    final title = _normaliseSearchText(song.title);
+    final titleCore = _normaliseSearchText(_stripTitleDecorations(song.title));
+    final titleCompact = titleCore.replaceAll(' ', '');
+    final artist = _normaliseSearchText(song.artist);
     final tokens = q.split(' ').where((token) => token.length > 1).toList();
 
-    var score = 0.0;
-    final combined1 = '$title $artist'.trim();
-    final combined2 = '$artist $title'.trim();
+    // Base API rank anchor so YT Music top ordering stays respected without burying later official tracks.
+    var score = (1000.0 - math.min(apiIndex, 15) * 5.0).clamp(0.0, 1000.0);
 
-    // Exact full title match awards the highest point boost.
-    if (title == q || combined1 == q || combined2 == q) score += 150;
-    // Title starting with query is a strong signal.
-    if (title.startsWith(q) || combined1.startsWith(q) || combined2.startsWith(q)) score += 80;
-    // Title contains query.
-    if (title.contains(q) || combined1.contains(q) || combined2.contains(q)) score += 50;
-    // Artist matches query.
-    if (artist.contains(q)) score += 20;
-    // Album matches query.
-    if (album.contains(q)) score += 10;
+    // Popularity weighting from parsed plays/views count (e.g. 3.7B -> +268, 1M -> +168, 5K -> +103).
+    final plays = YoutubeAccountService.lastSearchPopularity[song.id] ?? 0;
+    if (plays > 0) {
+      final logPlays = math.log(plays + 1) / math.ln10;
+      score += logPlays * 28.0;
+      if (plays < 50000) {
+        // Demote obscure low-play uploads compared to mainstream tracks.
+        score -= 90.0;
+      }
+    }
 
-    // Word token level scoring.
+    // Prefer songs with known duration & clean album metadata when tied with bare videos.
+    if (song.duration > 0) score += 25.0;
+
+    final combined1 = '$titleCore $artist'.trim();
+    final combined2 = '$artist $titleCore'.trim();
+
+    if (titleCore == q || title == q || combined1 == q || combined2 == q) {
+      score += 130;
+    } else if (titleCore.startsWith(q) ||
+        title.startsWith(q) ||
+        combined1.startsWith(q) ||
+        combined2.startsWith(q)) {
+      score += 85;
+    } else if (titleCore.contains(q) ||
+        title.contains(q) ||
+        combined1.contains(q) ||
+        combined2.contains(q)) {
+      score += 55;
+    } else if (qCompact.length >= 3 &&
+        (titleCompact == qCompact ||
+            titleCompact.startsWith(qCompact) ||
+            _isFuzzySingleTypoMatch(qCompact, titleCompact))) {
+      score += 75;
+    }
+
+    if (artist.contains(q)) score += 60;
+    if (primaryArtist.isNotEmpty && artist.contains(primaryArtist)) {
+      score += 75;
+    }
+
     for (final token in tokens) {
-      if (title.split(' ').contains(token)) score += 7;
-      if (title.contains(token)) score += 4;
-      if (artist.contains(token)) score += 2.5;
-      if (album.contains(token)) score += 1.5;
+      final titleWords = title.split(' ');
+      if (titleWords.contains(token) ||
+          titleWords.any((w) => _isFuzzySingleTypoMatch(token, w))) {
+        score += 10;
+      } else if (title.contains(token)) {
+        score += 5;
+      }
+      if (artist.contains(token)) score += 6;
     }
 
-    // Penalize unofficial variations (e.g., covers/remixes) unless the user explicitly searched for them.
-    final queryAsksVariant = q.contains('instrumental') ||
-        q.contains('cover') ||
-        q.contains('remix') ||
-        q.contains('karaoke') ||
-        q.contains('sped up') ||
-        q.contains('slowed');
-    final titleIsVariant = title.contains('instrumental') ||
-        title.contains('cover') ||
-        title.contains('karaoke') ||
-        title.contains('remix') ||
-        title.contains('sped up') ||
-        title.contains('slowed');
-    if (titleIsVariant && !queryAsksVariant) score -= 50;
-
-    // Massively boost official tracks
-    if (title.contains('official video') || title.contains('official audio') || title.contains('official lyric')) {
-      score += 200;
+    const variantTerms = [
+      'instrumental',
+      'cover',
+      'karaoke',
+      'remix',
+      'sped up',
+      'slowed',
+      'reverb',
+      'nightcore',
+      '8d',
+      'ringtone',
+      'tutorial',
+      'reaction',
+      'lofi',
+      'lo-fi',
+      'mashup',
+      'full bass',
+      'dj ',
+      'piano version',
+      'afro soul',
+      'afro house',
+      'tunisian',
+      'arabic version',
+      'hindi version',
+      'shinchan voice',
+      'acoustic',
+      'extended version',
+      'dance mix',
+    ];
+    final queryAsksVariant = variantTerms.any(q.contains) || q.contains('live');
+    final rawLower = song.title.toLowerCase();
+    final titleIsVariant = variantTerms.any(
+          (term) => title.contains(term) || rawLower.contains(term),
+        ) ||
+        rawLower.contains('(live') ||
+        rawLower.contains('[live');
+    if (titleIsVariant && !queryAsksVariant) {
+      score -= 240;
     }
 
-    // Prefer official audio releases with proper album titles over generic videos.
-    if (song.album != 'Music Video' && song.album != 'Online Video') {
-      score += 80;
-    } else {
-      score -= 40;
+    // Demote spam/clickbait re-uploads with heavy underscores or pipes.
+    if (song.title.contains('__') ||
+        RegExp(r'_.+_').hasMatch(song.title) ||
+        '|'.allMatches(song.title).length >= 2) {
+      score -= 140;
     }
-    // Boost tracks with typical radio song lengths (between 1 and 12 minutes).
-    if (song.duration > 60 && song.duration < 720) score += 5;
-    if (song.source == 'youtube') score += 2;
+
     return score;
+  }
+
+  static String _stripTitleDecorations(String title) {
+    return title
+        .replaceAll(RegExp(r'\((?:feat\.?|ft\.?|with)[^)]*\)', caseSensitive: false), ' ')
+        .replaceAll(RegExp(r'\[[^\]]*\]'), ' ')
+        .trim();
+  }
+
+  static String _normaliseSearchText(String text) {
+    return text
+        .toLowerCase()
+        .replaceAll(RegExp(r"[!?'’.,`]"), '')
+        .replaceAll(RegExp(r'[^a-z0-9\s]'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+  }
+
+  static bool _isFuzzySingleTypoMatch(String a, String b) {
+    if (a.isEmpty || b.isEmpty) return false;
+    if ((a.length - b.length).abs() > 1) return false;
+    if (a.length < 3 || b.length < 3) return a == b;
+    // Damerau-Levenshtein distance <= 1 handles typos like "fien" vs "fein"/"fen".
+    final n = a.length;
+    final m = b.length;
+    final dp = List.generate(n + 1, (_) => List<int>.filled(m + 1, 0));
+    for (var i = 0; i <= n; i++) {
+      dp[i][0] = i;
+    }
+    for (var j = 0; j <= m; j++) {
+      dp[0][j] = j;
+    }
+    for (var i = 1; i <= n; i++) {
+      for (var j = 1; j <= m; j++) {
+        final cost = a[i - 1] == b[j - 1] ? 0 : 1;
+        var val = dp[i - 1][j] + 1;
+        if (dp[i][j - 1] + 1 < val) val = dp[i][j - 1] + 1;
+        if (dp[i - 1][j - 1] + cost < val) val = dp[i - 1][j - 1] + cost;
+        if (i > 1 &&
+            j > 1 &&
+            a[i - 1] == b[j - 2] &&
+            a[i - 2] == b[j - 1] &&
+            dp[i - 2][j - 2] + 1 < val) {
+          val = dp[i - 2][j - 2] + 1;
+        }
+        dp[i][j] = val;
+      }
+    }
+    return dp[n][m] <= 1;
   }
 
   // Analyzes the user's listening history to generate seed topics for recommendations.
@@ -1146,13 +1450,16 @@ class ApiService {
   static Future<void> _ensureYtInitialized() {
     return _ytInitFuture ??= () async {
       try {
-        await _ytMusic.initialize(gl: 'US', hl: 'en');
+        await _ytMusic.initialize(hl: 'en');
       } catch (error) {
         debugPrint('YTMusic initialization failed: $error');
       }
       try {
         if (!YtFlutterMusicapi().isInitialized) {
-           await YtFlutterMusicapi().initialize(country: 'US');
+          final detectedCountry = (_ytMusic.config['GL'] ?? '').trim();
+          await YtFlutterMusicapi().initialize(
+            country: detectedCountry.isNotEmpty ? detectedCountry : 'US',
+          );
         }
       } catch (error) {
         debugPrint('YtFlutterMusicapi initialization failed: $error');

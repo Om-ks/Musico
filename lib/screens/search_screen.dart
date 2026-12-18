@@ -7,6 +7,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 
 import '../models/music_playlist.dart';
 import '../models/song.dart';
+import '../providers/account_provider.dart';
 import '../providers/player_provider.dart';
 import '../services/api_service.dart';
 import '../services/storage_service.dart';
@@ -87,6 +88,8 @@ class _SearchScreenState extends State<SearchScreen> {
     final cleanQuery = query.trim();
     if (cleanQuery.isEmpty) return;
 
+    final account = context.read<AccountProvider>();
+
     // Unfocus to dismiss the on-screen keyboard
     _focus.unfocus();
     _debounce?.cancel();
@@ -100,18 +103,29 @@ class _SearchScreenState extends State<SearchScreen> {
       _liveSuggestions = [];
     });
 
-    // Concurrently fetch songs (up to 50) and playlists (up to 10)
-    final results = await Future.wait<dynamic>([
-      ApiService.search(cleanQuery, limit: 50),
-      ApiService.searchPlaylists(cleanQuery, limit: 10),
-    ]);
-    if (!mounted) return;
+    try {
+      final authHeaders = await account.getAuthHeaders();
 
-    setState(() {
-      _results = results[0] as List<Song>;
-      _playlists = results[1] as List<MusicPlaylist>;
-      _loading = false;
-    });
+      // Concurrently fetch songs (up to 50) and playlists (up to 10)
+      final results = await Future.wait<dynamic>([
+        ApiService.search(cleanQuery, limit: 50, authHeaders: authHeaders),
+        ApiService.searchPlaylists(cleanQuery, limit: 10),
+      ]).timeout(const Duration(seconds: 18));
+      if (!mounted) return;
+
+      setState(() {
+        _results = results[0] as List<Song>;
+        _playlists = results[1] as List<MusicPlaylist>;
+        _loading = false;
+      });
+    } catch (e) {
+      debugPrint('Search failed for "$cleanQuery": $e');
+      if (mounted) {
+        setState(() {
+          _loading = false;
+        });
+      }
+    }
   }
 
   // Called every time the user types or deletes a character in the search input field.

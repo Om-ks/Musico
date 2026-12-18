@@ -27,6 +27,11 @@ class YoutubeAccountService {
   /// user sees instant visual feedback without deleted items reappearing.
   static final Set<String> _deletedPlaylistItems = {};
 
+  /// Transient play/view counts captured during InnerTube search parsing,
+  /// keyed by video ID, so ApiService can prioritize genuine popular tracks
+  /// over low-play knockoff covers.
+  static final Map<String, int> lastSearchPopularity = {};
+
   /// Constructs the specific HTTP headers required by YouTube Music's internal API ("InnerTube").
   ///
   /// What it does:
@@ -230,7 +235,7 @@ class YoutubeAccountService {
       // Initialize the dart_ytmusic_api helper to obtain active InnerTube client configuration
       final yt = ytm.YTMusic();
       if (!yt.hasInitialized) {
-        await yt.initialize(gl: 'US', hl: 'en').catchError((_) => yt);
+        await yt.initialize(hl: 'en').catchError((_) => yt);
       }
       // InnerTube API key and client configuration defaults for YouTube Music Web ("WEB_REMIX")
       final apiKey = yt.config['INNERTUBE_API_KEY'] ?? 'AIzaSyC1nBR9Gs1m4Hnbp6Ur0qa9Ta1IO9oPras';
@@ -902,6 +907,21 @@ class YoutubeAccountService {
     try {
       debugPrint('YT Parser: Starting parse for $album');
 
+      // Extract fallback cover art from playlist/album header when track thumbnails are omitted.
+      String headerThumb = '';
+      try {
+        final headerThumbs = _findNodesRecursive(data['header'], 'thumbnails');
+        for (final node in headerThumbs) {
+          if (node is List && node.isNotEmpty) {
+            final url = (node.last as Map?)?['url']?.toString().trim() ?? '';
+            if (url.isNotEmpty) {
+              headerThumb = url.startsWith('//') ? 'https:$url' : url;
+              break;
+            }
+          }
+        }
+      } catch (_) {}
+
       // --- STAGE 1: LOCATE SONG ITEMS USING STANDARD JSON PATHS ---
       // YouTube Music responses can be structured in several ways depending on whether
       // it is an initial page load, a continuation, or a new 2025 API response.
@@ -1133,8 +1153,14 @@ class YoutubeAccountService {
           }
 
           if (list is List && list.isNotEmpty) {
-            thumbnailUrl = (list.last as Map)['url'] ?? '';
+            final raw = ((list.last as Map)['url'] ?? '').toString().trim();
+            thumbnailUrl = raw.startsWith('//') ? 'https:$raw' : raw;
           }
+        }
+        if (thumbnailUrl.isEmpty) {
+          thumbnailUrl = headerThumb.isNotEmpty
+              ? headerThumb
+              : 'https://i.ytimg.com/vi/$videoId/hqdefault.jpg';
         }
 
         // Construct the Song data model
@@ -2437,6 +2463,623 @@ class YoutubeAccountService {
         .replaceAll('&apos;', "'")
         .replaceAll('&lt;', '<')
         .replaceAll('&gt;', '>');
+  }
+
+  /// Queries YouTube Music's InnerTube `/youtubei/v1/search` endpoint directly.
+  /// Passing [headers] from `AccountProvider.getAuthHeaders()` preserves the signed-in
+  /// user's personalized ranking (including the `musicCardShelfRenderer` Top Result card),
+  /// while omitting `gl` lets InnerTube auto-detect the user's actual region.
+  Future<List<Song>> searchMusic(
+    Map<String, String>? headers,
+    String query, {
+    String? params,
+    int limit = 25,
+  }) async {
+    final cleanQuery = query.trim();
+    if (cleanQuery.isEmpty) return [];
+
+    try {
+      final yt = ytm.YTMusic();
+      if (!yt.hasInitialized) {
+        await yt.initialize(hl: 'en').catchError((_) => yt);
+      }
+
+      final apiKey = yt.config['INNERTUBE_API_KEY'] ??
+          'AIzaSyC1nBR9Gs1m4Hnbp6Ur0qa9Ta1IO9oPras';
+      final clientName =
+          yt.config['INNERTUBE_CONTEXT_CLIENT_NAME'] ?? 'WEB_REMIX';
+      final clientVersion =
+          yt.config['INNERTUBE_CLIENT_VERSION'] ?? '1.20240610.01.00';
+      final gl = (yt.config['GL'] ?? '').trim();
+      final hl = (yt.config['HL'] ?? 'en').trim();
+      final visitorData = (yt.config['VISITOR_DATA'] ?? '').trim();
+
+      Map<String, String> buildHeaders(Map<String, String>? auth) {
+        if (auth != null && auth.isNotEmpty) {
+          final h = Map<String, String>.from(_buildInnerTubeHeaders(auth));
+          h.remove('X-Youtube-Client-Version');
+          h['X-Youtube-Client-Version'] = clientVersion;
+          h['Accept-Language'] = 'en-US,en;q=0.9';
+          h['Referer'] = 'https://music.youtube.com/';
+          if (visitorData.isNotEmpty && !h.containsKey('X-Goog-Visitor-Id')) {
+            h['X-Goog-Visitor-Id'] = visitorData;
+          }
+          return h;
+        }
+        return <String, String>{
+          'Content-Type': 'application/json',
+          'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                  '(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
+          'Accept-Language': 'en-US,en;q=0.9',
+          'Origin': 'https://music.youtube.com',
+          'Referer': 'https://music.youtube.com/',
+          'X-YouTube-Client-Name': '67',
+          'X-YouTube-Client-Version': clientVersion,
+          if (visitorData.isNotEmpty) 'X-Goog-Visitor-Id': visitorData,
+        };
+      }
+
+      final body = <String, dynamic>{
+        'context': {
+          'client': {
+            'clientName': clientName,
+            'clientVersion': clientVersion,
+            'hl': hl.isNotEmpty ? hl : 'en',
+            if (gl.isNotEmpty) 'gl': gl,
+            if (visitorData.isNotEmpty) 'visitorData': visitorData,
+          },
+          'request': {'useSsl': true},
+        },
+        'query': cleanQuery,
+        if (params != null && params.isNotEmpty) 'params': params,
+      };
+
+      final searchUri = Uri.parse(
+        'https://music.youtube.com/youtubei/v1/search?key=$apiKey&prettyPrint=false',
+      );
+      final encodedBody = jsonEncode(body);
+
+      var response = await http
+          .post(searchUri, headers: buildHeaders(headers), body: encodedBody)
+          .timeout(const Duration(seconds: 12));
+
+      // If authenticated request was rejected (e.g. expired cookie), fall back to anonymous search.
+      if (response.statusCode != 200 && headers != null && headers.isNotEmpty) {
+        debugPrint(
+          'InnerTube auth search failed (${response.statusCode}), retrying anonymously...',
+        );
+        response = await http
+            .post(searchUri, headers: buildHeaders(null), body: encodedBody)
+            .timeout(const Duration(seconds: 12));
+      }
+
+      if (response.statusCode != 200) {
+        debugPrint(
+          'InnerTube searchMusic failed (${response.statusCode}) for "$cleanQuery"',
+        );
+        return [];
+      }
+
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) return [];
+
+      return _parseInnerTubeSearchResults(decoded, limit: limit);
+    } catch (e) {
+      debugPrint('InnerTube searchMusic error for "$cleanQuery": $e');
+      return [];
+    }
+  }
+
+  List<Song> _parseInnerTubeSearchResults(
+    Map<String, dynamic> root, {
+    required int limit,
+  }) {
+    final songs = <Song>[];
+    final deferredCardContents = <Song>[];
+    final seenIds = <String>{};
+
+    void addSong(Song? song, {bool defer = false}) {
+      if (song == null || song.id.isEmpty) return;
+      if (!seenIds.add(song.id)) return;
+      if (defer) {
+        deferredCardContents.add(song);
+      } else {
+        songs.add(song);
+      }
+    }
+
+    final tabs = _findNodesRecursive(root, 'tabRenderer');
+    final sections = <dynamic>[];
+    for (final tab in tabs) {
+      final content = tab['content'];
+      if (content is Map<String, dynamic>) {
+        final sectionList = content['sectionListRenderer'];
+        if (sectionList is Map<String, dynamic> &&
+            sectionList['contents'] is List) {
+          sections.addAll(sectionList['contents'] as List);
+        }
+      }
+    }
+
+    if (sections.isEmpty) {
+      final sectionLists = _findNodesRecursive(root, 'sectionListRenderer');
+      for (final sectionList in sectionLists) {
+        if (sectionList['contents'] is List) {
+          sections.addAll(sectionList['contents'] as List);
+        }
+      }
+    }
+
+    for (final section in sections) {
+      if (songs.length >= limit) break;
+      if (section is! Map<String, dynamic>) continue;
+
+      if (section['musicCardShelfRenderer'] is Map<String, dynamic>) {
+        final card = section['musicCardShelfRenderer'] as Map<String, dynamic>;
+        addSong(_parseMusicCardShelfSong(card));
+        // Card sub-items are often fan remixes/slowed versions; keep them after main results.
+        final cardContents = card['contents'];
+        if (cardContents is List) {
+          for (final item in cardContents) {
+            if (item is Map<String, dynamic> &&
+                item['musicResponsiveListItemRenderer']
+                    is Map<String, dynamic>) {
+              addSong(
+                _parseSearchResponsiveItem(
+                  item['musicResponsiveListItemRenderer']
+                      as Map<String, dynamic>,
+                ),
+                defer: true,
+              );
+            }
+          }
+        }
+      }
+
+      final shelves = <Map<String, dynamic>>[];
+      if (section['musicShelfRenderer'] is Map<String, dynamic>) {
+        shelves.add(section['musicShelfRenderer'] as Map<String, dynamic>);
+      }
+      if (section['itemSectionRenderer'] is Map<String, dynamic>) {
+        final inner = (section['itemSectionRenderer']
+            as Map<String, dynamic>)['contents'];
+        if (inner is List) {
+          for (final entry in inner) {
+            if (entry is! Map<String, dynamic>) continue;
+            if (entry['musicShelfRenderer'] is Map<String, dynamic>) {
+              shelves.add(entry['musicShelfRenderer'] as Map<String, dynamic>);
+            } else if (entry['musicResponsiveListItemRenderer']
+                is Map<String, dynamic>) {
+              // Unfiltered YT Music search returns main songs/videos directly inside itemSectionRenderer.
+              addSong(
+                _parseSearchResponsiveItem(
+                  entry['musicResponsiveListItemRenderer']
+                      as Map<String, dynamic>,
+                ),
+              );
+            }
+          }
+        }
+      }
+
+      for (final shelf in shelves) {
+        if (songs.length >= limit) break;
+        final shelfTitle =
+            _readSearchRunsText(shelf['title']).trim().toLowerCase();
+        // Skip purely non-playable shelves (albums/artists/playlists/profiles/podcasts).
+        if (shelfTitle == 'albums' ||
+            shelfTitle == 'artists' ||
+            shelfTitle == 'community playlists' ||
+            shelfTitle == 'featured playlists' ||
+            shelfTitle == 'profiles' ||
+            shelfTitle == 'podcasts' ||
+            shelfTitle == 'episodes') {
+          continue;
+        }
+        final isVideoShelf = shelfTitle == 'videos';
+        final contents = shelf['contents'];
+        if (contents is! List) continue;
+        for (final entry in contents) {
+          if (songs.length >= limit) break;
+          if (entry is Map<String, dynamic> &&
+              entry['musicResponsiveListItemRenderer']
+                  is Map<String, dynamic>) {
+            addSong(
+              _parseSearchResponsiveItem(
+                entry['musicResponsiveListItemRenderer']
+                    as Map<String, dynamic>,
+                preferVideoLabel: isVideoShelf,
+              ),
+            );
+          }
+        }
+      }
+    }
+
+    if (songs.length < limit && deferredCardContents.isNotEmpty) {
+      songs.addAll(deferredCardContents);
+    }
+
+    return songs.take(limit).toList();
+  }
+
+  Song? _parseMusicCardShelfSong(Map<String, dynamic> card) {
+    final title = _readSearchRunsText(card['title']).trim();
+    if (title.isEmpty) return null;
+
+    String videoId = _extractWatchVideoId(card['onTap']);
+    if (videoId.isEmpty) {
+      final titleRuns = card['title']?['runs'];
+      if (titleRuns is List) {
+        for (final run in titleRuns) {
+          if (run is Map<String, dynamic>) {
+            videoId = _extractWatchVideoId(run['navigationEndpoint']);
+            if (videoId.isNotEmpty) break;
+          }
+        }
+      }
+    }
+    if (videoId.isEmpty) {
+      final overlayId = _extractWatchVideoId(
+        card['thumbnailOverlay']?['musicItemThumbnailOverlayRenderer']
+            ?['content']?['musicPlayButtonRenderer']?['playNavigationEndpoint'],
+      );
+      if (overlayId.isNotEmpty) videoId = overlayId;
+    }
+    if (videoId.isEmpty) {
+      // Only treat the Top Card as a song/video when it resolves directly to a videoId.
+      final buttons = card['buttons'];
+      if (buttons is List) {
+        for (final btn in buttons) {
+          if (btn is Map<String, dynamic>) {
+            final br = btn['buttonRenderer'];
+            if (br is Map<String, dynamic>) {
+              final iconType =
+                  br['icon']?['iconType']?.toString().toUpperCase() ?? '';
+              final text = _readSearchRunsText(br['text']).trim().toLowerCase();
+              if (iconType == 'PLAY_ARROW' || text == 'play') {
+                videoId = _extractWatchVideoId(
+                  br['command'] ?? br['navigationEndpoint'],
+                );
+                if (videoId.isNotEmpty) break;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (videoId.isEmpty) return null;
+
+    final subtitleRuns = card['subtitle']?['runs'];
+    final metadata = _extractMetadataFromRuns(
+      subtitleRuns is List ? subtitleRuns : const [],
+    );
+
+    final thumbUrl = _extractBestThumbnailUrl(
+      card['thumbnail']?['musicThumbnailRenderer']?['thumbnail']?['thumbnails'],
+      videoId,
+    );
+
+    if (metadata.playsCount > 0) {
+      lastSearchPopularity[videoId] = metadata.playsCount;
+    }
+
+    final isVideo = metadata.typeLabel == 'video';
+    return Song(
+      id: videoId,
+      title: _unescape(title),
+      artist: metadata.artist.isNotEmpty
+          ? _unescape(metadata.artist)
+          : 'Unknown Artist',
+      album: metadata.album.isNotEmpty
+          ? _unescape(metadata.album)
+          : (isVideo ? 'Music Video' : _unescape(title)),
+      duration: metadata.durationSeconds,
+      thumbnailUrl: thumbUrl,
+      source: 'youtube',
+    );
+  }
+
+  Song? _parseSearchResponsiveItem(
+    Map<String, dynamic> item, {
+    bool preferVideoLabel = false,
+  }) {
+    String videoId = item['playlistItemData']?['videoId']?.toString() ?? '';
+    if (videoId.isEmpty) {
+      videoId = _extractWatchVideoId(
+        item['overlay']?['musicItemThumbnailOverlayRenderer']?['content']
+            ?['musicPlayButtonRenderer']?['playNavigationEndpoint'],
+      );
+    }
+    if (videoId.isEmpty) {
+      videoId = _extractWatchVideoId(item['navigationEndpoint']);
+    }
+
+    final flexColumns = item['flexColumns'];
+    String title = '';
+    if (flexColumns is List && flexColumns.isNotEmpty) {
+      final firstText =
+          flexColumns[0]?['musicResponsiveListItemFlexColumnRenderer']?['text'];
+      title = _readSearchRunsText(firstText).trim();
+      if (videoId.isEmpty && firstText is Map<String, dynamic>) {
+        final runs = firstText['runs'];
+        if (runs is List) {
+          for (final run in runs) {
+            if (run is Map<String, dynamic>) {
+              videoId = _extractWatchVideoId(run['navigationEndpoint']);
+              if (videoId.isNotEmpty) break;
+            }
+          }
+        }
+      }
+    }
+
+    if (videoId.isEmpty || title.isEmpty) return null;
+
+    final watchType = item['overlay']?['musicItemThumbnailOverlayRenderer']
+            ?['content']?['musicPlayButtonRenderer']?['playNavigationEndpoint']
+            ?['watchEndpoint']?['watchEndpointMusicSupportedConfigs']
+            ?['watchEndpointMusicConfig']?['musicVideoType']
+        ?.toString();
+    if (watchType == 'MUSIC_VIDEO_TYPE_PODCAST_EPISODE') return null;
+
+    final collectedRuns = <dynamic>[];
+    if (flexColumns is List) {
+      for (var i = 1; i < flexColumns.length; i++) {
+        final runs = flexColumns[i]
+            ?['musicResponsiveListItemFlexColumnRenderer']?['text']?['runs'];
+        if (runs is List) {
+          if (collectedRuns.isNotEmpty) {
+            collectedRuns.add(const {'text': ' • '});
+          }
+          collectedRuns.addAll(runs);
+        }
+      }
+    }
+
+    final fixedColumns = item['fixedColumns'];
+    if (fixedColumns is List) {
+      for (final col in fixedColumns) {
+        final runs = col?['musicResponsiveListItemFixedColumnRenderer']?['text']
+            ?['runs'];
+        if (runs is List) {
+          if (collectedRuns.isNotEmpty) {
+            collectedRuns.add(const {'text': ' • '});
+          }
+          collectedRuns.addAll(runs);
+        }
+      }
+    }
+
+    final metadata = _extractMetadataFromRuns(collectedRuns);
+    final thumbUrl = _extractBestThumbnailUrl(
+      item['thumbnail']?['musicThumbnailRenderer']?['thumbnail']?['thumbnails'],
+      videoId,
+    );
+
+    if (metadata.playsCount > 0) {
+      lastSearchPopularity[videoId] = metadata.playsCount;
+    }
+
+    final isVideo = preferVideoLabel || metadata.typeLabel == 'video';
+    return Song(
+      id: videoId,
+      title: _unescape(title),
+      artist: metadata.artist.isNotEmpty
+          ? _unescape(metadata.artist)
+          : 'Unknown Artist',
+      album: metadata.album.isNotEmpty
+          ? _unescape(metadata.album)
+          : (isVideo ? 'Music Video' : _unescape(title)),
+      duration: metadata.durationSeconds,
+      thumbnailUrl: thumbUrl,
+      source: 'youtube',
+    );
+  }
+
+  String _extractWatchVideoId(dynamic endpoint) {
+    if (endpoint is! Map<String, dynamic>) return '';
+    final watch = endpoint['watchEndpoint'];
+    if (watch is Map<String, dynamic>) {
+      return watch['videoId']?.toString().trim() ?? '';
+    }
+    return '';
+  }
+
+  String _readSearchRunsText(dynamic textObj) {
+    if (textObj is! Map<String, dynamic>) return '';
+    final simpleText = textObj['simpleText'];
+    if (simpleText is String && simpleText.trim().isNotEmpty) {
+      return simpleText;
+    }
+    final runs = textObj['runs'];
+    if (runs is List) {
+      return runs
+          .whereType<Map<String, dynamic>>()
+          .map((r) => r['text']?.toString() ?? '')
+          .join();
+    }
+    return '';
+  }
+
+  ({
+    String artist,
+    String album,
+    int durationSeconds,
+    String typeLabel,
+    int playsCount,
+  }) _extractMetadataFromRuns(List<dynamic> runs) {
+    final artists = <String>[];
+    final fallbackTokens = <String>[];
+    String album = '';
+    int durationSeconds = 0;
+    String typeLabel = '';
+    int playsCount = 0;
+
+    final durationExact = RegExp(r'^(?:\d{1,2}:)?\d{1,2}:\d{2}$');
+    final durationEmbedded = RegExp(r'\b((?:\d{1,2}:)?\d{1,2}:\d{2})\b');
+    final countPattern = RegExp(
+      r'^(\d[\d.,]*)\s*([KMBT])?\s*(?:plays?|views?|listeners?|subscribers?)$',
+      caseSensitive: false,
+    );
+    final datePattern = RegExp(
+      r'^(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2},\s+\d{4}$',
+      caseSensitive: false,
+    );
+
+    for (final rawRun in runs) {
+      if (rawRun is! Map) continue;
+      final runText = (rawRun['text']?.toString() ?? '').trim();
+      if (runText.isEmpty ||
+          runText == '•' ||
+          runText == '·' ||
+          runText == '|' ||
+          runText == ',' ||
+          runText == '&') {
+        continue;
+      }
+
+      final lower = runText.toLowerCase();
+      if (lower == 'song' ||
+          lower == 'video' ||
+          lower == 'ep' ||
+          lower == 'single' ||
+          lower == 'album' ||
+          lower == 'playlist' ||
+          lower == 'artist' ||
+          lower == 'episode') {
+        if (lower == 'video' || lower == 'song') {
+          typeLabel = lower;
+        }
+        continue;
+      }
+
+      if (datePattern.hasMatch(runText)) {
+        continue;
+      }
+
+      if (durationExact.hasMatch(runText)) {
+        final parsed = _parseSearchDuration(runText);
+        if (parsed > 0 && durationSeconds == 0) durationSeconds = parsed;
+        continue;
+      }
+
+      final countMatch = countPattern.firstMatch(runText);
+      if (countMatch != null) {
+        final parsedPlays = _parseCompactCount(
+          countMatch.group(1) ?? '',
+          countMatch.group(2) ?? '',
+        );
+        if (parsedPlays > playsCount) playsCount = parsedPlays;
+        continue;
+      }
+
+      final nav = rawRun['navigationEndpoint'];
+      String? pageType;
+      if (nav is Map) {
+        final browseEndpoint = nav['browseEndpoint'];
+        if (browseEndpoint is Map) {
+          final supported =
+              browseEndpoint['browseEndpointContextSupportedConfigs'];
+          if (supported is Map) {
+            final musicConfig = supported['browseEndpointContextMusicConfig'];
+            if (musicConfig is Map) {
+              pageType = musicConfig['pageType']?.toString();
+            }
+          }
+        }
+      }
+
+      if (pageType == 'MUSIC_PAGE_TYPE_ARTIST' ||
+          pageType == 'MUSIC_PAGE_TYPE_USER_CHANNEL') {
+        if (!artists.contains(runText)) artists.add(runText);
+        continue;
+      }
+      if (pageType == 'MUSIC_PAGE_TYPE_ALBUM') {
+        if (album.isEmpty) album = runText;
+        continue;
+      }
+
+      final embeddedMatch = durationEmbedded.firstMatch(runText);
+      if (embeddedMatch != null) {
+        final parsed = _parseSearchDuration(embeddedMatch.group(1) ?? '');
+        if (parsed > 0 && durationSeconds == 0) durationSeconds = parsed;
+        final stripped =
+            runText.replaceAll(embeddedMatch.group(0) ?? '', '').trim();
+        if (stripped.isEmpty || stripped == '•' || stripped == '·') continue;
+      }
+
+      if (!countPattern.hasMatch(runText)) {
+        fallbackTokens.add(runText);
+      }
+    }
+
+    if (artists.isEmpty && fallbackTokens.isNotEmpty) {
+      artists.add(fallbackTokens.first);
+      if (album.isEmpty && fallbackTokens.length > 1) {
+        final candidateAlbum = fallbackTokens[1];
+        if (!countPattern.hasMatch(candidateAlbum) &&
+            !durationExact.hasMatch(candidateAlbum)) {
+          album = candidateAlbum;
+        }
+      }
+    } else if (album.isEmpty && fallbackTokens.isNotEmpty) {
+      final candidateAlbum = fallbackTokens.first;
+      if (!countPattern.hasMatch(candidateAlbum) &&
+          !durationExact.hasMatch(candidateAlbum) &&
+          !artists.contains(candidateAlbum)) {
+        album = candidateAlbum;
+      }
+    }
+
+    return (
+      artist: artists.join(', '),
+      album: album,
+      durationSeconds: durationSeconds,
+      typeLabel: typeLabel,
+      playsCount: playsCount,
+    );
+  }
+
+  int _parseCompactCount(String numberStr, String suffix) {
+    final cleaned = numberStr.replaceAll(',', '');
+    final base = double.tryParse(cleaned);
+    if (base == null) return 0;
+    switch (suffix.toUpperCase()) {
+      case 'B':
+        return (base * 1000000000).round();
+      case 'M':
+        return (base * 1000000).round();
+      case 'K':
+        return (base * 1000).round();
+      case 'T':
+        return (base * 1000000000000).round();
+      default:
+        return base.round();
+    }
+  }
+
+  int _parseSearchDuration(String text) {
+    final parts =
+        text.trim().split(':').map((p) => int.tryParse(p.trim())).toList();
+    if (parts.any((p) => p == null)) return 0;
+    if (parts.length == 2) return parts[0]! * 60 + parts[1]!;
+    if (parts.length == 3) return parts[0]! * 3600 + parts[1]! * 60 + parts[2]!;
+    return 0;
+  }
+
+  String _extractBestThumbnailUrl(dynamic thumbnails, String videoId) {
+    if (thumbnails is List && thumbnails.isNotEmpty) {
+      final last = thumbnails.last;
+      if (last is Map && last['url'] is String) {
+        final rawUrl = (last['url'] as String).trim();
+        if (rawUrl.isNotEmpty) {
+          return rawUrl.startsWith('//') ? 'https:$rawUrl' : rawUrl;
+        }
+      }
+    }
+    return 'https://img.youtube.com/vi/$videoId/hqdefault.jpg';
   }
 }
 

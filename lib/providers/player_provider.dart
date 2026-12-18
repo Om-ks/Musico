@@ -8,12 +8,14 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
 import 'package:rxdart/rxdart.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../models/song.dart';
 import '../services/api_service.dart';
 import '../services/download_service.dart';
 import '../services/musico_audio_handler.dart';
+import '../services/playback_db_service.dart';
 import '../services/storage_service.dart';
 import '../services/youtube_account_service.dart';
 import 'account_provider.dart';
@@ -43,19 +45,25 @@ class PlayerProvider extends ChangeNotifier {
   static const MethodChannel _filesChannel =
       MethodChannel('musico/device_files');
 
+  // Platform channels for the Brave-style Official Web Player engine on Android.
+  static const MethodChannel _webPlayerChannel =
+      MethodChannel('musico/web_player');
+  static const EventChannel _webPlayerEventsChannel =
+      EventChannel('musico/web_player_events');
+  static const String _useOfficialEngineKey = 'musico_use_yt_engine_v2';
+
   // The underlying audio player instance from the just_audio library.
-  // Configured with aggressive buffering thresholds to begin playback after only 500ms.
+  // Configured with aggressive start-up (500ms) and generous ahead/back buffers (180s / 45s)
+  // so brief connection drops mid-song keep playing seamlessly.
   final AudioPlayer _player = AudioPlayer(
     audioLoadConfiguration: const AudioLoadConfiguration(
       androidLoadControl: AndroidLoadControl(
-        // Start playback after buffering only 500ms — similar to Spotify and YouTube Music.
-        // The player continues buffering the rest of the song in the background while playing.
         minBufferDuration: Duration(seconds: 15),
-        maxBufferDuration: Duration(seconds: 90),
+        maxBufferDuration: Duration(seconds: 180),
         bufferForPlaybackDuration: Duration(milliseconds: 500),
         bufferForPlaybackAfterRebufferDuration: Duration(milliseconds: 1500),
         prioritizeTimeOverSizeThresholds: true,
-        backBufferDuration: Duration(seconds: 30),
+        backBufferDuration: Duration(seconds: 45),
       ),
     ),
   );
@@ -93,6 +101,9 @@ class PlayerProvider extends ChangeNotifier {
 
   // Current playback error status.
   PlayerError _error = PlayerError.none;
+
+  // Indicates whether the player is waiting for network connectivity after a network error.
+  bool _waitingForNetwork = false;
 
   // Playback speed multiplier (1.0 = normal speed, range 0.5 to 2.0).
   double _speed = 1.0;
@@ -172,6 +183,36 @@ class PlayerProvider extends ChangeNotifier {
   // Tracks whether any audible audio has successfully played from the current stream.
   bool _hasPlayedSomeAudio = false;
 
+  // SQLite-backed temporary playback store for seamless mid-song interruption recovery.
+  final PlaybackDbService _playbackDb = PlaybackDbService();
+
+  // Periodic timer that watches for internet connectivity return during outages.
+  Timer? _networkRecoveryTimer;
+
+  // True when playback should auto-resume at saved position once internet returns.
+  bool _resumeWhenNetworkReturns = false;
+
+  // Prevents overlapping connectivity checks inside the recovery timer.
+  bool _checkingNetwork = false;
+
+  // Throttles SQLite checkpoint writes during continuous playback.
+  DateTime _lastCheckpointSavedAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  // User preference: true = YT stream extractor -> ExoPlayer (default), false = Unofficial direct stream.
+  bool _useOfficialEngine = true;
+
+  // True when the currently loaded song is playing through the WebView engine (false for offline files or Classic mode).
+  bool _activeEngineIsWeb = false;
+
+  // True once the current WebView track has become ready for playback.
+  bool _webReady = false;
+
+  // Completer resolved when the WebView track finishes initial load or fails.
+  Completer<bool>? _webLoadCompleter;
+
+  // Subscription to WebView playback status events from Android.
+  StreamSubscription<dynamic>? _webEventsSub;
+
   // Getters providing read-only access to player state properties for UI widgets.
   Song? get currentSong => _currentSong;
   List<Song> get queue => _queue;
@@ -187,6 +228,11 @@ class PlayerProvider extends ChangeNotifier {
   bool get pitchEnabled => _pitchEnabled;
   bool get shuffleOn => _shuffleOn;
   bool get repeatOne => _repeatOne;
+  bool get useOfficialEngine => _useOfficialEngine;
+  bool get isUsingOfficialWebEngine => _activeEngineIsWeb;
+
+  // Indicates if the player is waiting for network connectivity after an error.
+  bool get waitingForNetwork => _waitingForNetwork;
 
   // Returns true if the current song is favorited, checking both account library and local storage.
   bool get isLiked {
@@ -219,9 +265,48 @@ class PlayerProvider extends ChangeNotifier {
     );
     unawaited(_configureAudioSession());
     _initStreams();
+    _initWebPlayerEvents();
+    unawaited(_loadEnginePreference());
     unawaited(_loadDownloadPaths());
+    unawaited(_restoreLastCheckpoint());
     unawaited(_player.setVolume(1.0));
     unawaited(_player.setLoopMode(_repeatOne ? LoopMode.one : LoopMode.off));
+  }
+
+  Future<void> _loadEnginePreference() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final saved = prefs.getBool(_useOfficialEngineKey);
+      if (saved != null && saved != _useOfficialEngine) {
+        _useOfficialEngine = saved;
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
+  /// Toggles between Official Brave-style WebView streaming and Classic just_audio extraction.
+  /// If an online song is currently loaded, reloads it from the current timestamp on the chosen engine.
+  Future<void> setUseOfficialEngine(bool enabled) async {
+    if (_useOfficialEngine == enabled) return;
+    _useOfficialEngine = enabled;
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_useOfficialEngineKey, enabled);
+    } catch (_) {}
+
+    final song = _currentSong;
+    if (song != null && await _validDownloadPath(song) == null) {
+      final resumePos =
+          _lastValidPosition > _position ? _lastValidPosition : _position;
+      await playSong(
+        song,
+        playlist: _queue,
+        forceReload: true,
+        userInitiated: true,
+        initialPosition: resumePos,
+      );
+    }
   }
 
   // Configures the system audio session for background music playback and handles interruptions.
@@ -234,11 +319,18 @@ class PlayerProvider extends ChangeNotifier {
 
       // Listen for interruptions like incoming phone calls or other apps playing audio.
       session.interruptionEventStream.listen((event) {
+        // BraveWebPlayer manages OS AudioFocus natively inside Chromium; ignore audio_session interruptions
+        // so WebView's own audio focus requests do not self-pause every next song.
+        if (_activeEngineIsWeb) return;
         if (event.begin) {
           switch (event.type) {
             case AudioInterruptionType.duck:
               // Lower volume temporarily so the user can hear notifications or GPS directions.
-              _player.setVolume(0.4);
+              if (_activeEngineIsWeb) {
+                unawaited(_setWebVolume(0.4));
+              } else {
+                _player.setVolume(0.4);
+              }
               break;
             case AudioInterruptionType.pause:
             case AudioInterruptionType.unknown:
@@ -250,7 +342,11 @@ class PlayerProvider extends ChangeNotifier {
           // Interruption has finished; restore volume.
           switch (event.type) {
             case AudioInterruptionType.duck:
-              _player.setVolume(1.0);
+              if (_activeEngineIsWeb) {
+                unawaited(_setWebVolume(1.0));
+              } else {
+                _player.setVolume(1.0);
+              }
               break;
             case AudioInterruptionType.pause:
               break;
@@ -299,12 +395,240 @@ class PlayerProvider extends ChangeNotifier {
     if (changed) notifyListeners();
   }
 
+  // Initializes Android WebView event stream for Brave-style Official Web Player mode.
+  void _initWebPlayerEvents() {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    _webEventsSub = _webPlayerEventsChannel.receiveBroadcastStream().listen(
+      _handleWebPlayerEvent,
+      onError: (Object error) {
+        debugPrint('Web player event error: $error');
+      },
+    );
+  }
+
+  void _handleWebPlayerEvent(dynamic raw) {
+    if (!_activeEngineIsWeb || _currentSong == null || raw is! Map) return;
+    final songId = raw['songId'] as String?;
+    if (songId == null || songId != _currentSong!.id) return;
+
+    final playing = raw['playing'] == true;
+    final loading = raw['loading'] == true;
+    final posMs = (raw['positionMs'] as num?)?.toInt() ?? 0;
+    final durMs = (raw['durationMs'] as num?)?.toInt() ?? 0;
+    final ended = raw['ended'] == true;
+    final errorMsg = raw['error'] as String?;
+
+    if (errorMsg != null && errorMsg.isNotEmpty) {
+      debugPrint('BraveWebPlayer error: $errorMsg');
+      final completer = _webLoadCompleter;
+      if (completer != null && !completer.isCompleted) {
+        completer.complete(false);
+      } else {
+        final savedPos =
+            _lastValidPosition > _position ? _lastValidPosition : _position;
+        unawaited(_saveCheckpointNow(
+            waitingForNetwork: true, positionOverride: savedPos));
+        unawaited(_recoverFromPlaybackError(force: true));
+      }
+      return;
+    }
+
+    var changed = false;
+    if (_isPlaying != playing) {
+      _isPlaying = playing;
+      changed = true;
+      unawaited(WakelockPlus.toggle(enable: _isPlaying));
+    }
+
+    final suppressSeekLoading =
+        DateTime.now().isBefore(_seekLoadingSuppressedUntil);
+    final nextLoading = loading && !suppressSeekLoading && !ended;
+    if (nextLoading != _isLoading) {
+      _isLoading = nextLoading;
+      changed = true;
+      if (_isLoading) {
+        _startBufferingWatchdog();
+      } else {
+        _stopBufferingWatchdog();
+      }
+    }
+
+    if (durMs > 0) {
+      final dur = Duration(milliseconds: durMs);
+      if ((_duration - dur).abs() > const Duration(milliseconds: 500)) {
+        _duration = dur;
+        changed = true;
+      }
+      if (_currentSong != null && _currentSong!.duration == 0) {
+        _currentSong = _currentSong!.copyWith(duration: dur.inSeconds);
+        unawaited(_recordRecentlyPlayed(_currentSong!));
+        changed = true;
+      }
+    }
+
+    final nextPos = Duration(milliseconds: posMs);
+    if (!(loading && posMs == 0 && _position > Duration.zero)) {
+      if (nextPos > Duration.zero) {
+        _lastValidPosition = nextPos;
+      }
+      if (nextPos > const Duration(seconds: 2)) {
+        _hasPlayedSomeAudio = true;
+      }
+      if ((_position - nextPos).abs() >= const Duration(milliseconds: 350)) {
+        _position = nextPos;
+        changed = true;
+      }
+    }
+
+    final readyNow = !loading && (playing || durMs > 0) && !ended;
+    if (readyNow) {
+      _webReady = true;
+      _completionHandledForKey = null;
+      if (_waitingForNetwork || _error != PlayerError.none) {
+        _waitingForNetwork = false;
+        _resumeWhenNetworkReturns = false;
+        _error = PlayerError.none;
+        _stopNetworkRecoveryWatcher();
+        changed = true;
+      }
+      final completer = _webLoadCompleter;
+      if (completer != null && !completer.isCompleted) {
+        completer.complete(true);
+      }
+    }
+
+    final now = DateTime.now();
+    if (_isPlaying &&
+        _currentSong != null &&
+        _position > Duration.zero &&
+        now.difference(_lastCheckpointSavedAt) >= const Duration(seconds: 3)) {
+      _lastCheckpointSavedAt = now;
+      unawaited(_saveCheckpointNow());
+    }
+
+    if (changed) notifyListeners();
+    if (_position > Duration.zero) {
+      _maybeAutoAdvanceFromPosition(_position);
+    }
+    if (ended) {
+      final completedChanged = _handlePlaybackCompleted();
+      if (completedChanged) notifyListeners();
+    }
+  }
+
+  Future<void> _stopWebPlayer() async {
+    _webReady = false;
+    final completer = _webLoadCompleter;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete(false);
+    }
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    try {
+      await _webPlayerChannel.invokeMethod<void>('stop');
+    } catch (_) {}
+  }
+
+  Future<void> _setWebVolume(double volume) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    try {
+      await _webPlayerChannel.invokeMethod<void>('setVolume', <String, dynamic>{
+        'volume': volume.clamp(0.0, 1.0).toDouble(),
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _syncWebEffects({
+    double? speedOverride,
+    double? pitchOverride,
+  }) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    try {
+      await _webPlayerChannel.invokeMethod<void>('setEffects', <String, dynamic>{
+        'bass': _bass,
+        'reverb': _reverb,
+        'speed': speedOverride ?? _speed,
+        'pitch': pitchOverride ?? _effectivePitch,
+        'pitchEnabled': _pitchEnabled,
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _releaseAudioSessionForWeb() async {
+    try {
+      final session = await AudioSession.instance;
+      await session.setActive(false);
+    } catch (_) {}
+  }
+
+  Future<bool> _playViaOfficialWebEngine(
+    Song song,
+    int requestId, {
+    Duration? initialPosition,
+  }) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return false;
+    if (requestId != _playRequestId) return false;
+
+    _activeEngineIsWeb = true;
+    _webReady = false;
+    _isPlaying = true;
+    _sourceSongs
+      ..clear()
+      ..add(song);
+    _sourceKeys
+      ..clear()
+      ..add(_songKey(song));
+    _lastAudioSourceIndex = 0;
+
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      unawaited(_effectsChannel.invokeMethod<void>('releaseAudioEffects'));
+    }
+    unawaited(_releaseAudioSessionForWeb());
+
+    final previous = _webLoadCompleter;
+    if (previous != null && !previous.isCompleted) {
+      previous.complete(false);
+    }
+    final completer = Completer<bool>();
+    _webLoadCompleter = completer;
+
+    try {
+      await _webPlayerChannel.invokeMethod<void>('load', <String, dynamic>{
+        'videoId': song.id,
+        'initialPositionMs': initialPosition?.inMilliseconds ?? 0,
+        'bass': _bass,
+        'reverb': _reverb,
+        'speed': _speed,
+        'pitch': _effectivePitch,
+        'pitchEnabled': _pitchEnabled,
+        'volume': 1.0,
+      });
+    } catch (e) {
+      debugPrint('BraveWebPlayer load invoke failed: $e');
+      if (!completer.isCompleted) completer.complete(false);
+      if (_activeEngineIsWeb && requestId == _playRequestId) {
+        _activeEngineIsWeb = false;
+      }
+      return false;
+    }
+
+    final ok = await completer.future
+        .timeout(const Duration(seconds: 25), onTimeout: () => false);
+    if (requestId != _playRequestId) return false;
+    if (!ok) {
+      await _stopWebPlayer();
+      _activeEngineIsWeb = false;
+      return false;
+    }
+    return true;
+  }
+
   // Subscribes to Just Audio reactive event streams to keep app UI synchronized with the audio engine.
   void _initStreams() {
     // 1. Playback position stream: throttled to 500ms intervals to prevent UI jank.
     _player.positionStream
         .throttleTime(const Duration(milliseconds: 500))
         .listen((position) {
+      if (_activeEngineIsWeb) return;
       if (position > const Duration(seconds: 0)) {
         _lastValidPosition = position;
       }
@@ -313,6 +637,15 @@ class PlayerProvider extends ChangeNotifier {
       if (position > const Duration(seconds: 2)) {
         _hasPlayedSomeAudio = true;
       }
+      // Periodically persist playback position in SQLite every 3 seconds during active playback.
+      final now = DateTime.now();
+      if (_isPlaying &&
+          _currentSong != null &&
+          position > Duration.zero &&
+          now.difference(_lastCheckpointSavedAt) >= const Duration(seconds: 3)) {
+        _lastCheckpointSavedAt = now;
+        unawaited(_saveCheckpointNow());
+      }
       notifyListeners();
       // Check if playback is close enough to the end of the song to prepare auto-advance.
       _maybeAutoAdvanceFromPosition(position);
@@ -320,6 +653,7 @@ class PlayerProvider extends ChangeNotifier {
 
     // 2. Duration stream: updates the total length of the active track once resolved by decoder.
     _player.durationStream.listen((duration) {
+      if (_activeEngineIsWeb) return;
       if (duration != null && duration > Duration.zero) {
         _duration = duration;
         
@@ -335,11 +669,13 @@ class PlayerProvider extends ChangeNotifier {
 
     // 3. Android audio session ID stream: re-links native equalizer/bass boost when audio track changes.
     _player.androidAudioSessionIdStream.listen((_) {
+      if (_activeEngineIsWeb) return;
       unawaited(_syncAndroidAudioEffects(forceRecreate: true));
     });
 
     // 4. Current index stream: detects when Just Audio advances through playlist audio sources.
     _player.currentIndexStream.listen((index) {
+      if (_activeEngineIsWeb) return;
       if (index == null ||
           index == _lastAudioSourceIndex ||
           index < 0 ||
@@ -352,6 +688,7 @@ class PlayerProvider extends ChangeNotifier {
 
     // 5. Player state stream: tracks playing/paused status, buffering states, and track completion.
     _player.playerStateStream.listen((state) {
+      if (_activeEngineIsWeb) return;
       var changed = false;
       // Handle playing vs paused transitions.
       if (_isPlaying != state.playing) {
@@ -385,9 +722,16 @@ class PlayerProvider extends ChangeNotifier {
         _stopBufferingWatchdog();
       }
 
-      // Reset track completion tracker once the new song becomes ready.
+      // Reset track completion tracker and clear network wait once the song becomes ready.
       if (state.processingState == ProcessingState.ready) {
         _completionHandledForKey = null;
+        if (_waitingForNetwork || _error != PlayerError.none) {
+          _waitingForNetwork = false;
+          _resumeWhenNetworkReturns = false;
+          _error = PlayerError.none;
+          _stopNetworkRecoveryWatcher();
+          changed = true;
+        }
       }
 
       // Handle song finish event when processing state reaches completed.
@@ -402,7 +746,12 @@ class PlayerProvider extends ChangeNotifier {
     _player.playbackEventStream.listen(
       (_) {},
       onError: (Object error, StackTrace stackTrace) {
+        if (_activeEngineIsWeb) return;
         debugPrint('Playback stream error: $error');
+        final savedPos =
+            _lastValidPosition > _position ? _lastValidPosition : _position;
+        unawaited(_saveCheckpointNow(
+            waitingForNetwork: true, positionOverride: savedPos));
         // Force recovery if error is an expired stream URL (HTTP 403) or network failure.
         if (error.toString().contains('403') ||
             error.toString().contains('network')) {
@@ -419,7 +768,8 @@ class PlayerProvider extends ChangeNotifier {
   void _startBufferingWatchdog() {
     _bufferingWatchdog?.cancel();
     if (!_isPlaying || _currentSong == null) return;
-    _bufferingWatchdog = Timer(const Duration(seconds: 12), () {
+    _bufferingWatchdog =
+        Timer(Duration(seconds: _activeEngineIsWeb ? 20 : 12), () {
       if (_isLoading && _isPlaying && !_recoveringPlaybackError) {
         debugPrint('Buffering watchdog triggered - attempting recovery');
         unawaited(_recoverFromPlaybackError(force: true));
@@ -446,24 +796,32 @@ class PlayerProvider extends ChangeNotifier {
 
     debugPrint('Playback completed for: ${song.title}');
 
-    // Detect if the song ended prematurely (e.g. stream URL broke immediately after starting).
+    final savedPos =
+        _lastValidPosition > _position ? _lastValidPosition : _position;
+
+    // Detect premature completion caused by mid-song connection drop or immediate stream failure.
     final playedRealAudio = _hasPlayedSomeAudio ||
         _position > const Duration(seconds: 2) ||
         _duration > const Duration(seconds: 3);
-    if (!playedRealAudio && _duration > Duration.zero) {
-      debugPrint('Song ended too quickly, possible stream failure.');
-      _isPlaying = false;
-      _isLoading = false;
-      _error = PlayerError.streamUnavailable;
-      notifyListeners();
-      // Proceed to next song if repeat-one is not locking the player.
-      if (!_repeatOne) _startAutoAdvance();
+    final endedFarBeforeDuration = _duration > const Duration(seconds: 15) &&
+        savedPos > Duration.zero &&
+        savedPos < _duration - const Duration(seconds: 6);
+
+    if ((!playedRealAudio && _duration > Duration.zero) ||
+        endedFarBeforeDuration) {
+      debugPrint(
+          'Song ended prematurely at ${savedPos.inSeconds}s / ${_duration.inSeconds}s, attempting recovery.');
+      _completionHandledForKey = null;
+      unawaited(_handlePrematureCompletion(song, savedPos));
       return true;
     }
 
+    // Track finished normally: clear its temporary resume position in SQLite.
+    unawaited(_playbackDb.clearSongResumePosition(completedKey));
+
     // If repeat-one mode is active, loop the current song from beginning.
     if (_repeatOne) {
-      unawaited(_player.seek(Duration.zero));
+      unawaited(seek(Duration.zero, userInitiated: false));
       _startPlayback();
       return false;
     }
@@ -471,6 +829,20 @@ class PlayerProvider extends ChangeNotifier {
     // Normal queue behavior: auto-advance to next song.
     _startAutoAdvance();
     return false;
+  }
+
+  // Handles premature completion when a stream cuts off mid-song: waits for internet instead of skipping.
+  Future<void> _handlePrematureCompletion(
+      Song song, Duration savedPosition) async {
+    if (_currentSong == null || _songKey(_currentSong!) != _songKey(song)) {
+      return;
+    }
+    final online = await _hasWorkingInternet();
+    if (!online) {
+      await _enterWaitingForNetwork(song, savedPosition);
+      return;
+    }
+    await _recoverFromPlaybackError(force: true);
   }
 
   // Secondary safety check: evaluates playback position to detect song ending.
@@ -543,11 +915,16 @@ class PlayerProvider extends ChangeNotifier {
         !forceReload) {
       _adoptPlaylist(song, playlist);
       if (userInitiated) _markUserInteraction();
-      // Pre-warm the next songs in the queue in the background.
-      unawaited(_prefetchBackgroundQueue(_playRequestId, account: account));
-      
+      // Pre-warm the next songs in the queue in the background (classic engine only).
+      if (!_useOfficialEngine) {
+        unawaited(_prefetchBackgroundQueue(_playRequestId, account: account));
+      }
+
       // If paused or idle, resume playback immediately.
-      if (!_isPlaying && _player.processingState != ProcessingState.idle) {
+      final canResume = _activeEngineIsWeb
+          ? (!_isPlaying && _webReady)
+          : (!_isPlaying && _player.processingState != ProcessingState.idle);
+      if (canResume) {
         _startPlayback();
       }
       return;
@@ -555,22 +932,28 @@ class PlayerProvider extends ChangeNotifier {
 
     // Increment request ID to cancel and ignore any previous pending play requests.
     final requestId = ++_playRequestId;
+    _stopNetworkRecoveryWatcher();
+    _waitingForNetwork = false;
+    _resumeWhenNetworkReturns = false;
     try {
+      await _stopWebPlayer();
       await _player.stop(); // Stop audio engine synchronously to prevent overlapping sound
     } catch (_) {}
 
-    // Reset playback tracking state.
+    // Reset playback tracking state (preserving initialPosition when resuming from interruption).
+    final startPos = initialPosition ?? Duration.zero;
     _completionHandledForKey = null;
     _currentSong = song;
-    _hasPlayedSomeAudio = false;
+    _hasPlayedSomeAudio = startPos > const Duration(seconds: 2);
     _error = PlayerError.none;
     _isLoading = true;
-    _position = Duration.zero;
-    _lastValidPosition = Duration.zero;
+    _position = startPos;
+    _lastValidPosition = startPos;
     _duration =
         song.duration > 0 ? Duration(seconds: song.duration) : Duration.zero;
     _adoptPlaylist(song, playlist);
     if (userInitiated) _markUserInteraction();
+    unawaited(_saveCheckpointNow(positionOverride: startPos));
     notifyListeners();
     
     try {
@@ -585,6 +968,12 @@ class PlayerProvider extends ChangeNotifier {
       // Abort if another play request superseded this one while waiting.
       if (requestId != _playRequestId) return;
       if (playedSong == null) {
+        final online = await _hasWorkingInternet();
+        if (requestId != _playRequestId) return;
+        if (!online) {
+          await _enterWaitingForNetwork(song, startPos);
+          return;
+        }
         _error = PlayerError.streamUnavailable;
         _isLoading = false;
         notifyListeners();
@@ -603,8 +992,15 @@ class PlayerProvider extends ChangeNotifier {
       _isLiked = await storage.isLiked(_currentSong!.id);
       // Record song into listening history.
       await _recordRecentlyPlayed(_currentSong!);
+      unawaited(_saveCheckpointNow());
     } catch (e) {
       if (requestId != _playRequestId) return;
+      final online = await _hasWorkingInternet();
+      if (requestId != _playRequestId) return;
+      if (!online) {
+        await _enterWaitingForNetwork(song, startPos);
+        return;
+      }
       _error = PlayerError.networkError;
       debugPrint('Playback failed for ${song.title}: $e');
     } finally {
@@ -616,7 +1012,7 @@ class PlayerProvider extends ChangeNotifier {
   }
 
   // Attempts automatic playback recovery when a stream drops or encounters HTTP 403 Forbidden.
-  // Throttled to prevent recovery loops, clears cached stream URLs, and resumes from saved position.
+  // If offline, enters network-wait mode preserving exact timestamp in SQLite and resumes once online.
   Future<void> _recoverFromPlaybackError({bool force = false}) async {
     if (_recoveringPlaybackError) return;
     final now = DateTime.now();
@@ -628,24 +1024,185 @@ class PlayerProvider extends ChangeNotifier {
     _lastPlaybackRecoveryAt = now;
     _recoveringPlaybackError = true;
     // Remember current playback position so song resumes seamlessly where it left off.
-    final savedPosition = _lastValidPosition > _position ? _lastValidPosition : _position;
+    final savedPosition =
+        _lastValidPosition > _position ? _lastValidPosition : _position;
     try {
       final song = _currentSong;
       if (song == null) return;
-      debugPrint('Recovering playback for ${song.title} (force=$force)');
+      debugPrint(
+          'Recovering playback for ${song.title} at ${savedPosition.inSeconds}s (force=$force)');
+
+      // Check local downloaded file first so offline tracks still play without network.
+      final localPath = await _validDownloadPath(song);
+      if (localPath == null) {
+        final online = await _hasWorkingInternet();
+        if (!online) {
+          await _enterWaitingForNetwork(song, savedPosition);
+          return;
+        }
+      }
+
       // Invalidate possibly expired audio stream URL in the cache.
       ApiService.clearStreamCache(song.id, song.source);
       _isLoading = true;
       _error = PlayerError.none;
+      _position = savedPosition;
+      _lastValidPosition = savedPosition;
       notifyListeners();
       await playSong(song,
-          playlist: _queue, forceReload: true, userInitiated: false, initialPosition: savedPosition);
+          playlist: _queue,
+          forceReload: true,
+          userInitiated: false,
+          initialPosition: savedPosition);
     } catch (e) {
-      _error = PlayerError.networkError;
-      _isLoading = false;
-      notifyListeners();
+      final song = _currentSong;
+      if (song != null && !await _hasWorkingInternet()) {
+        await _enterWaitingForNetwork(song, savedPosition);
+      } else {
+        _error = PlayerError.networkError;
+        _isLoading = false;
+        notifyListeners();
+      }
     } finally {
       _recoveringPlaybackError = false;
+    }
+  }
+
+  // Saves interrupted playback state to SQLite and watches until internet returns (even 5+ mins later).
+  Future<void> _enterWaitingForNetwork(
+      Song song, Duration savedPosition) async {
+    if (_currentSong == null || _songKey(_currentSong!) != _songKey(song)) {
+      return;
+    }
+    _playRequestId++;
+    try {
+      if (_activeEngineIsWeb) {
+        await _webPlayerChannel.invokeMethod<void>('pause');
+      }
+      await _player.pause();
+    } catch (_) {}
+
+    _waitingForNetwork = true;
+    _resumeWhenNetworkReturns = true;
+    _isPlaying = false;
+    _isLoading = false;
+    _error = PlayerError.networkError;
+    _position = savedPosition;
+    _lastValidPosition = savedPosition;
+    await _saveCheckpointNow(
+        waitingForNetwork: true, positionOverride: savedPosition);
+    notifyListeners();
+    _startNetworkRecoveryWatcher(song, savedPosition);
+  }
+
+  void _startNetworkRecoveryWatcher(Song song, Duration savedPosition) {
+    _networkRecoveryTimer?.cancel();
+    _networkRecoveryTimer =
+        Timer.periodic(const Duration(seconds: 3), (timer) async {
+      if (!_waitingForNetwork ||
+          !_resumeWhenNetworkReturns ||
+          _currentSong == null ||
+          _songKey(_currentSong!) != _songKey(song)) {
+        timer.cancel();
+        return;
+      }
+      if (_checkingNetwork) return;
+      _checkingNetwork = true;
+      try {
+        final online = await _hasWorkingInternet();
+        if (!online) return;
+        if (!_waitingForNetwork ||
+            !_resumeWhenNetworkReturns ||
+            _currentSong == null ||
+            _songKey(_currentSong!) != _songKey(song)) {
+          timer.cancel();
+          return;
+        }
+        timer.cancel();
+        _networkRecoveryTimer = null;
+        _waitingForNetwork = false;
+        _resumeWhenNetworkReturns = false;
+        debugPrint(
+            'Internet restored! Resuming ${song.title} from ${savedPosition.inSeconds}s');
+        ApiService.clearStreamCache(song.id, song.source);
+        await playSong(
+          song,
+          playlist: _queue,
+          forceReload: true,
+          userInitiated: false,
+          initialPosition: savedPosition,
+        );
+      } finally {
+        _checkingNetwork = false;
+      }
+    });
+  }
+
+  void _stopNetworkRecoveryWatcher() {
+    _networkRecoveryTimer?.cancel();
+    _networkRecoveryTimer = null;
+  }
+
+  Future<bool> _hasWorkingInternet() async {
+    try {
+      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+        final connected =
+            await _filesChannel.invokeMethod<bool>('isNetworkAvailable') ??
+                true;
+        if (!connected) return false;
+      }
+      final result = await InternetAddress.lookup('music.youtube.com')
+          .timeout(const Duration(seconds: 2));
+      return result.isNotEmpty && result.first.rawAddress.isNotEmpty;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _saveCheckpointNow({
+    bool waitingForNetwork = false,
+    Duration? positionOverride,
+  }) async {
+    final song = _currentSong;
+    if (song == null) return;
+    final pos = positionOverride ??
+        (_position > Duration.zero ? _position : _lastValidPosition);
+    await _playbackDb.saveCheckpoint(
+      song: song,
+      queue: _queue.isNotEmpty ? _queue : [song],
+      queueIndex: _queueIndex,
+      position: pos,
+      duration: _duration,
+      waitingForNetwork: waitingForNetwork,
+    );
+  }
+
+  Future<void> _restoreLastCheckpoint() async {
+    try {
+      final checkpoint = await _playbackDb.loadCheckpoint();
+      if (checkpoint == null || _currentSong != null) return;
+      final age = DateTime.now().difference(checkpoint.updatedAt);
+      if (age > const Duration(hours: 24)) return;
+
+      _currentSong = checkpoint.song;
+      _queue = checkpoint.queue;
+      _queueIndex = checkpoint.queueIndex;
+      _position = checkpoint.position;
+      _lastValidPosition = checkpoint.position;
+      _duration = checkpoint.duration;
+      _isPlaying = false;
+      _isLoading = false;
+      _isLiked = await storage.isLiked(checkpoint.song.id);
+
+      if (checkpoint.waitingForNetwork) {
+        _waitingForNetwork = true;
+        _resumeWhenNetworkReturns = true;
+        _error = PlayerError.networkError;
+        _startNetworkRecoveryWatcher(checkpoint.song, checkpoint.position);
+      }
+      notifyListeners();
+    } catch (e) {
+      debugPrint('Failed to restore playback checkpoint: $e');
     }
   }
 
@@ -711,7 +1268,31 @@ class PlayerProvider extends ChangeNotifier {
           return true;
         }
 
-        // Step 2: Fetch remote streaming URLs via ApiService.
+        // Step 2: When YT Stream mode is enabled, extract real URL cleanly via Chromium WebView
+        // and play natively through just_audio (ExoPlayer inside AudioService) so background/screen-off is smooth.
+        if (_useOfficialEngine &&
+            !kIsWeb &&
+            defaultTargetPlatform == TargetPlatform.android &&
+            candidate.source == 'youtube') {
+          final exoOk = await _playViaYtExtractorThenExoPlayer(
+            candidate,
+            requestId,
+            account: account,
+            initialPosition: initialPosition,
+          );
+          if (exoOk) return true;
+          if (finished || requestId != _playRequestId) return false;
+
+          final webOk = await _playViaOfficialWebEngine(
+            candidate,
+            requestId,
+            initialPosition: initialPosition,
+          );
+          if (webOk) return true;
+          if (finished || requestId != _playRequestId) return false;
+        }
+
+        // Step 3: Fetch remote streaming URLs via ApiService (Classic engine / fallback).
         final urls =
             await ApiService.getStreamUrls(candidate.id, candidate.source)
                 .timeout(fastTimeout
@@ -815,7 +1396,14 @@ class PlayerProvider extends ChangeNotifier {
       Song song, AudioSource audioSource, int requestId,
       {required bool prefetchQueue, AccountProvider? account, Duration? initialPosition}) async {
     if (requestId != _playRequestId) return;
-    
+
+    _activeEngineIsWeb = false;
+    await _stopWebPlayer();
+    try {
+      final session = await AudioSession.instance;
+      await session.setActive(true);
+    } catch (_) {}
+
     // Store current active source track.
     _sourceSongs
       ..clear()
@@ -831,6 +1419,18 @@ class PlayerProvider extends ChangeNotifier {
     await _player
         .setAudioSource(audioSource, initialPosition: initialPosition)
         .timeout(prefetchQueue ? _streamLoadTimeout : _localLoadTimeout);
+
+    if (requestId != _playRequestId) return;
+
+    // Ensure HTTP streams actually seek to the interrupted timestamp if initialPosition was ignored during prepare.
+    if (initialPosition != null &&
+        initialPosition > const Duration(seconds: 1) &&
+        (_player.position - initialPosition).abs() >
+            const Duration(seconds: 2)) {
+      try {
+        await _player.seek(initialPosition);
+      } catch (_) {}
+    }
         
     if (requestId != _playRequestId) return;
     
@@ -848,8 +1448,9 @@ class PlayerProvider extends ChangeNotifier {
 
   // Wraps a remote stream URL in an AudioSource with MediaItem metadata for lock screen and notification controls.
   Future<AudioSource> _audioSourceFor(Song song, String streamUrl,
-      {AccountProvider? account}) async {
-    final headers = await _headersFor(song, account: account);
+      {AccountProvider? account, Map<String, String>? customHeaders}) async {
+    final headers = customHeaders ?? await _headersFor(song, account: account);
+    final art = song.bestThumbnailUrl;
     return AudioSource.uri(Uri.parse(streamUrl),
         headers: headers,
         tag: MediaItem(
@@ -857,30 +1458,104 @@ class PlayerProvider extends ChangeNotifier {
             album: song.album,
             title: song.title,
             artist: song.artist,
-            artUri: song.thumbnailUrl.isNotEmpty
-                ? Uri.tryParse(song.thumbnailUrl)
-                : null));
+            artUri: art.isNotEmpty ? Uri.tryParse(art) : null));
   }
 
   // Wraps a local downloaded audio file path in an AudioSource for offline playback.
-  AudioSource _localAudioSourceFor(Song song, String localPath) =>
-      AudioSource.uri(Uri.file(localPath),
-          tag: MediaItem(
-              id: '${song.source}:${song.id}',
-              album: song.album,
-              title: song.title,
-              artist: song.artist,
-              artUri: song.thumbnailUrl.isNotEmpty
-                  ? Uri.tryParse(song.thumbnailUrl)
-                  : null));
+  AudioSource _localAudioSourceFor(Song song, String localPath) {
+    final art = song.bestThumbnailUrl;
+    return AudioSource.uri(Uri.file(localPath),
+        tag: MediaItem(
+            id: '${song.source}:${song.id}',
+            album: song.album,
+            title: song.title,
+            artist: song.artist,
+            artUri: art.isNotEmpty ? Uri.tryParse(art) : null));
+  }
+
+  Future<bool> _playViaYtExtractorThenExoPlayer(
+    Song candidate,
+    int requestId, {
+    AccountProvider? account,
+    Duration? initialPosition,
+  }) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return false;
+    for (final forceRefresh in const [false, true]) {
+      if (requestId != _playRequestId) return false;
+      try {
+        final raw = await _webPlayerChannel
+            .invokeMethod<Map<dynamic, dynamic>>('extractAudioStream', {
+          'videoId': candidate.id,
+          'forceRefresh': forceRefresh,
+        }).timeout(const Duration(seconds: 22), onTimeout: () => null);
+        if (raw == null || requestId != _playRequestId) continue;
+
+        final url = (raw['url'] as String?) ?? '';
+        if (url.isEmpty) continue;
+
+        final userAgent = (raw['userAgent'] as String?) ?? '';
+        final cookies = (raw['cookies'] as String?) ?? '';
+        final referer =
+            (raw['referer'] as String?) ?? 'https://m.youtube.com/';
+        final origin = (raw['origin'] as String?) ?? 'https://m.youtube.com';
+
+        final headers = <String, String>{
+          if (userAgent.isNotEmpty) 'User-Agent': userAgent,
+          'Referer': referer,
+          'Origin': origin,
+          if (cookies.isNotEmpty) 'Cookie': cookies,
+          'Accept': '*/*',
+        };
+
+        final source = await _audioSourceFor(
+          candidate,
+          url,
+          account: account,
+          customHeaders: headers,
+        );
+        await _setAudioSourceAndPlay(
+          candidate,
+          source,
+          requestId,
+          prefetchQueue: true,
+          account: account,
+          initialPosition: initialPosition,
+        );
+        return true;
+      } catch (e) {
+        debugPrint(
+          'YT extractor->ExoPlayer failed (forceRefresh=$forceRefresh): $e',
+        );
+        if (requestId != _playRequestId) return false;
+      }
+    }
+    return false;
+  }
 
   // Pre-fetches streaming URLs for upcoming tracks in the queue ahead of time.
   // When the user taps Next, the next song begins playing instantaneously without buffering delay.
   Future<void> _prefetchBackgroundQueue(int requestId,
       {AccountProvider? account}) async {
+    if (_activeEngineIsWeb) return;
     if (requestId != _playRequestId) return;
     final start = _queueIndex + 1;
     if (start >= _queue.length) return;
+
+    if (_useOfficialEngine &&
+        !kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.android) {
+      final nextSong = _queue[start];
+      if (nextSong.source == 'youtube' &&
+          await _validDownloadPath(nextSong) == null) {
+        try {
+          unawaited(_webPlayerChannel.invokeMethod<void>('extractAudioStream', {
+            'videoId': nextSong.id,
+            'forceRefresh': false,
+          }));
+        } catch (_) {}
+      }
+      return;
+    }
 
     // Fast stage: pre-fetch the next 3 songs immediately with small staggered delays.
     for (var i = start; i < math.min(_queue.length, start + 3); i++) {
@@ -928,8 +1603,12 @@ class PlayerProvider extends ChangeNotifier {
   // Returns effective pitch: if pitch control is disabled, pitch naturally follows playback speed.
   double get _effectivePitch => _pitchEnabled ? _pitch : _speed;
 
-  // Applies active speed and pitch configurations to the Just Audio player.
+  // Applies active speed and pitch configurations to the active playback engine.
   Future<void> _applyTempo() async {
+    if (_activeEngineIsWeb) {
+      await _syncWebEffects();
+      return;
+    }
     await _player.setSpeed(_speed);
     await _player.setPitch(_effectivePitch);
   }
@@ -961,10 +1640,26 @@ class PlayerProvider extends ChangeNotifier {
       pauseFromNotification();
     } else {
       final song = _currentSong;
-      if (song != null &&
-          (_player.processingState == ProcessingState.idle ||
-              _player.processingState == ProcessingState.completed)) {
-        await playSong(song, playlist: _queue, forceReload: true);
+      final needsReload = _activeEngineIsWeb
+          ? (!_webReady ||
+              (_duration > Duration.zero &&
+                  _position >= _duration - const Duration(milliseconds: 500)))
+          : (_player.processingState == ProcessingState.idle ||
+              _player.processingState == ProcessingState.completed);
+      if (song != null && (_waitingForNetwork || needsReload)) {
+        final atEnd = _activeEngineIsWeb
+            ? (_duration > Duration.zero &&
+                _position >= _duration - const Duration(milliseconds: 500))
+            : _player.processingState == ProcessingState.completed;
+        final resumePos = atEnd
+            ? null
+            : (_position > Duration.zero ? _position : _lastValidPosition);
+        await playSong(
+          song,
+          playlist: _queue,
+          forceReload: true,
+          initialPosition: resumePos,
+        );
         return;
       }
       _startPlayback();
@@ -978,10 +1673,26 @@ class PlayerProvider extends ChangeNotifier {
       return;
     }
     final song = _currentSong;
-    if (song != null &&
-        (_player.processingState == ProcessingState.idle ||
-            _player.processingState == ProcessingState.completed)) {
-      await playSong(song, playlist: _queue, forceReload: true);
+    final needsReload = _activeEngineIsWeb
+        ? (!_webReady ||
+            (_duration > Duration.zero &&
+                _position >= _duration - const Duration(milliseconds: 500)))
+        : (_player.processingState == ProcessingState.idle ||
+            _player.processingState == ProcessingState.completed);
+    if (song != null && (_waitingForNetwork || needsReload)) {
+      final atEnd = _activeEngineIsWeb
+          ? (_duration > Duration.zero &&
+              _position >= _duration - const Duration(milliseconds: 500))
+          : _player.processingState == ProcessingState.completed;
+      final resumePos = atEnd
+          ? null
+          : (_position > Duration.zero ? _position : _lastValidPosition);
+      await playSong(
+        song,
+        playlist: _queue,
+        forceReload: true,
+        initialPosition: resumePos,
+      );
       return;
     }
     _startPlayback();
@@ -990,28 +1701,45 @@ class PlayerProvider extends ChangeNotifier {
   // Pauses playback from system notification or lock screen widget.
   Future<void> pauseFromNotification() async {
     _markUserInteraction();
+    _stopNetworkRecoveryWatcher();
+    _waitingForNetwork = false;
+    _resumeWhenNetworkReturns = false;
     _isPlaying = false;
+    unawaited(_saveCheckpointNow(waitingForNetwork: false));
     notifyListeners();
-    unawaited(_syncAndroidAudioEffects(playingOverride: false));
-    unawaited(_player.pause());
+    if (_activeEngineIsWeb) {
+      unawaited(_webPlayerChannel.invokeMethod<void>('pause'));
+    } else {
+      unawaited(_syncAndroidAudioEffects(playingOverride: false));
+      unawaited(_player.pause());
+    }
   }
 
   // Stops audio playback completely, clears the active queue, and cleans up native effects.
   Future<void> closePlayer() async {
     _playRequestId++;
+    _stopNetworkRecoveryWatcher();
+    _stopBufferingWatchdog();
+    _waitingForNetwork = false;
+    _resumeWhenNetworkReturns = false;
     _completionHandledForKey = null;
     _autoAdvancing = false;
+    _activeEngineIsWeb = false;
+    _webReady = false;
     _currentSong = null;
     _queue = [];
     _queueIndex = 0;
     _isPlaying = false;
     _isLoading = false;
     _position = Duration.zero;
+    _lastValidPosition = Duration.zero;
     _duration = Duration.zero;
     _error = PlayerError.none;
     _sourceSongs.clear();
     _sourceKeys.clear();
+    unawaited(_playbackDb.clearCheckpoint());
     notifyListeners();
+    await _stopWebPlayer();
     await _player.stop();
     // Release native Android audio effects (equalizer and bass boost session).
     if (defaultTargetPlatform == TargetPlatform.android) {
@@ -1025,6 +1753,16 @@ class PlayerProvider extends ChangeNotifier {
       playSong(song);
     } else {
       _queue.insert(_queueIndex + 1, song);
+      notifyListeners();
+    }
+  }
+
+  // Appends a song to the end of the active queue (or starts playing if idle).
+  void addToQueue(Song song) {
+    if (_queue.isEmpty) {
+      playSong(song);
+    } else {
+      _queue.add(song);
       notifyListeners();
     }
   }
@@ -1089,7 +1827,11 @@ class PlayerProvider extends ChangeNotifier {
   Future<void> _stopPlaybackAtQueueBoundary() async {
     _playRequestId++;
     _completionHandledForKey = null;
-    await _player.pause();
+    if (_activeEngineIsWeb) {
+      await _webPlayerChannel.invokeMethod<void>('pause');
+    } else {
+      await _player.pause();
+    }
     _isPlaying = false;
     _isLoading = false;
     _error = PlayerError.none;
@@ -1137,10 +1879,20 @@ class PlayerProvider extends ChangeNotifier {
     if (userInitiated) _markUserInteraction();
     final clamped = _clampToDuration(position);
     _position = clamped;
+    _lastValidPosition = clamped;
     // Suppress loading spinners briefly during manual seeking.
     _seekLoadingSuppressedUntil =
         DateTime.now().add(const Duration(milliseconds: 900));
+    unawaited(_saveCheckpointNow(positionOverride: clamped));
     notifyListeners();
+    if (_activeEngineIsWeb) {
+      try {
+        await _webPlayerChannel.invokeMethod<void>('seek', <String, dynamic>{
+          'positionMs': clamped.inMilliseconds,
+        });
+      } catch (_) {}
+      return;
+    }
     await _player.seek(clamped);
   }
 
@@ -1179,9 +1931,20 @@ class PlayerProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  // Starts audio playback in Just Audio, engages Android effects, and attaches error listeners.
+  // Starts audio playback in the active engine, engages effects, and attaches error listeners.
   void _startPlayback() {
     _isPlaying = true;
+    notifyListeners();
+    if (_activeEngineIsWeb) {
+      unawaited(_syncWebEffects());
+      unawaited(_webPlayerChannel
+          .invokeMethod<void>('play')
+          .catchError((Object error, StackTrace stackTrace) {
+        debugPrint('Web playback start failed: $error');
+        unawaited(_recoverFromPlaybackError());
+      }));
+      return;
+    }
     unawaited(_syncAndroidAudioEffects(playingOverride: true));
     unawaited(_player.play().catchError((Object error, StackTrace stackTrace) {
       debugPrint('Playback start failed: $error');
@@ -1194,10 +1957,14 @@ class PlayerProvider extends ChangeNotifier {
   void _scheduleAndroidEffectResync() {
     if (defaultTargetPlatform != TargetPlatform.android) return;
     Future<void>.delayed(const Duration(milliseconds: 250), () async {
-      if (_currentSong != null) await _syncAndroidAudioEffects();
+      if (_currentSong != null && !_activeEngineIsWeb) {
+        await _syncAndroidAudioEffects();
+      }
     });
     Future<void>.delayed(const Duration(milliseconds: 900), () async {
-      if (_currentSong != null) await _syncAndroidAudioEffects();
+      if (_currentSong != null && !_activeEngineIsWeb) {
+        await _syncAndroidAudioEffects();
+      }
     });
   }
 
@@ -1229,10 +1996,25 @@ class PlayerProvider extends ChangeNotifier {
       final shuttleSpeed = deltaRadians >= 0
           ? (0.9 + intensity * 1.1).clamp(0.5, 2.0).toDouble()
           : (0.5 + intensity * 0.8).clamp(0.5, 2.0).toDouble();
-      await _player.setSpeed(shuttleSpeed);
-      await _player.setPitch(_pitchEnabled ? _pitch : shuttleSpeed);
+      if (_activeEngineIsWeb) {
+        await _syncWebEffects(
+          speedOverride: shuttleSpeed,
+          pitchOverride: _pitchEnabled ? _pitch : shuttleSpeed,
+        );
+      } else {
+        await _player.setSpeed(shuttleSpeed);
+        await _player.setPitch(_pitchEnabled ? _pitch : shuttleSpeed);
+      }
     }
-    await _player.seek(clamped);
+    if (_activeEngineIsWeb) {
+      try {
+        await _webPlayerChannel.invokeMethod<void>('seek', <String, dynamic>{
+          'positionMs': clamped.inMilliseconds,
+        });
+      } catch (_) {}
+    } else {
+      await _player.seek(clamped);
+    }
   }
 
   // Concludes a vinyl scratch gesture when the user lifts their finger.
@@ -1244,21 +2026,29 @@ class PlayerProvider extends ChangeNotifier {
   }
 
   // Sets bass boost intensity level (clamped between 0.0 off and 1.0 maximum).
-  // Sends updated values to native Android audio effects via platform channel.
+  // Sends updated values to native Android audio effects or Web Audio DSP graph.
   Future<void> setBass(double value) async {
     _markUserInteraction();
     _bass = value.clamp(0.0, 1.0).toDouble();
-    await _syncAndroidAudioEffects();
-    notifyListeners();
+    if (_activeEngineIsWeb) {
+      await _syncWebEffects();
+    } else {
+      await _syncAndroidAudioEffects();
+    }
+    _notifyUiOnly();
   }
 
   // Sets environmental reverb level (clamped between 0.0 dry and 1.0 wet).
-  // Sends updated values to native Android audio effects via platform channel.
+  // Sends updated values to native Android audio effects or Web Audio DSP graph.
   Future<void> setReverb(double value) async {
     _markUserInteraction();
     _reverb = value.clamp(0.0, 1.0).toDouble();
-    await _syncAndroidAudioEffects();
-    notifyListeners();
+    if (_activeEngineIsWeb) {
+      await _syncWebEffects();
+    } else {
+      await _syncAndroidAudioEffects();
+    }
+    _notifyUiOnly();
   }
 
   // Downloads a song into the app's private offline directory.
@@ -1325,14 +2115,26 @@ class PlayerProvider extends ChangeNotifier {
       }
       final sourcePath = localPath;
       var fileName = _deviceFileName(song, sourcePath);
-      // Append '_applied' suffix to filename if exported with custom sound effects.
+      final hasEffectsToApply = applyEffects &&
+          (_bass > 0.001 ||
+              _reverb > 0.001 ||
+              (_speed - 1.0).abs() > 0.001 ||
+              (_effectivePitch - 1.0).abs() > 0.001);
+      // Append '_applied.m4a' when exported with custom sound effects since offline render outputs AAC/M4A.
       if (applyEffects) {
         final nameParts = fileName.split('.');
         if (nameParts.length > 1) {
           final ext = nameParts.removeLast();
-          fileName = '${nameParts.join('.')}_applied.$ext';
+          final finalExt = hasEffectsToApply &&
+                  defaultTargetPlatform == TargetPlatform.android
+              ? 'm4a'
+              : ext;
+          fileName = '${nameParts.join('.')}_applied.$finalExt';
         } else {
-          fileName = '${fileName}_applied';
+          fileName = hasEffectsToApply &&
+                  defaultTargetPlatform == TargetPlatform.android
+              ? '${fileName}_applied.m4a'
+              : '${fileName}_applied';
         }
       }
       // On Android, use the native files channel to insert the track into MediaStore Downloads.
@@ -1480,6 +2282,11 @@ class PlayerProvider extends ChangeNotifier {
     }
   }
 
+  // Notifies UI widgets without triggering heavy MediaSession Binder IPC during slider drags.
+  void _notifyUiOnly() {
+    super.notifyListeners();
+  }
+
   // Overrides notifyListeners to automatically publish state changes to the system notification.
   @override
   void notifyListeners() {
@@ -1511,8 +2318,12 @@ class PlayerProvider extends ChangeNotifier {
   // Disposes the player instance and releases native Android audio effects when the provider is destroyed.
   @override
   void dispose() {
+    _stopNetworkRecoveryWatcher();
+    _stopBufferingWatchdog();
+    unawaited(_webEventsSub?.cancel());
     if (defaultTargetPlatform == TargetPlatform.android) {
       unawaited(_effectsChannel.invokeMethod<void>('releaseAudioEffects'));
+      unawaited(_webPlayerChannel.invokeMethod<void>('dispose'));
     }
     _player.dispose();
     super.dispose();

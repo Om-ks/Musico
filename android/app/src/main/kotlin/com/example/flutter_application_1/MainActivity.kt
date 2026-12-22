@@ -67,8 +67,11 @@ class MainActivity : AudioServiceActivity() {
                     val speed = (call.argument<Number>("speed") ?: 1.0).toDouble()
                     val pitch = (call.argument<Number>("pitch") ?: 1.0).toDouble()
                     val pitchEnabled = call.argument<Boolean>("pitchEnabled") ?: false
+                    val eightD = (call.argument<Number>("eightD") ?: 0.0).toDouble()
+                    val eightDSpeed = (call.argument<Number>("eightDSpeed") ?: 1.0).toDouble()
+                    val eightDSpace = (call.argument<Number>("eightDSpace") ?: 0.75).toDouble()
                     val volume = (call.argument<Number>("volume") ?: 1.0).toDouble()
-                    player.load(videoId, initialPositionMs, bass, reverb, speed, pitch, pitchEnabled, volume)
+                    player.load(videoId, initialPositionMs, bass, reverb, speed, pitch, pitchEnabled, eightD, eightDSpeed, eightDSpace, volume)
                     result.success(true)
                 }
                 "play" -> {
@@ -99,7 +102,10 @@ class MainActivity : AudioServiceActivity() {
                     val speed = (call.argument<Number>("speed") ?: 1.0).toDouble()
                     val pitch = (call.argument<Number>("pitch") ?: 1.0).toDouble()
                     val pitchEnabled = call.argument<Boolean>("pitchEnabled") ?: false
-                    player.setEffects(bass, reverb, speed, pitch, pitchEnabled)
+                    val eightD = (call.argument<Number>("eightD") ?: 0.0).toDouble()
+                    val eightDSpeed = (call.argument<Number>("eightDSpeed") ?: 1.0).toDouble()
+                    val eightDSpace = (call.argument<Number>("eightDSpace") ?: 0.75).toDouble()
+                    player.setEffects(bass, reverb, speed, pitch, pitchEnabled, eightD, eightDSpeed, eightDSpace)
                     result.success(true)
                 }
                 "extractAudioStream" -> {
@@ -127,9 +133,12 @@ class MainActivity : AudioServiceActivity() {
                     val sessionId = call.argument<Int>("sessionId") ?: 0
                     val bass = call.argument<Double>("bass") ?: 0.0
                     val reverb = call.argument<Double>("reverb") ?: 0.0
+                    val eightD = call.argument<Double>("eightD") ?: 0.0
+                    val eightDSpeed = call.argument<Double>("eightDSpeed") ?: 1.0
+                    val eightDSpace = call.argument<Double>("eightDSpace") ?: 0.75
                     val forceRecreate = call.argument<Boolean>("forceRecreate") ?: false
                     val playing = call.argument<Boolean>("playing") ?: true
-                    result.success(applyEffects(sessionId, bass, reverb, forceRecreate, playing))
+                    result.success(applyEffects(sessionId, bass, reverb, eightD, eightDSpeed, eightDSpace, forceRecreate, playing))
                 }
                 "releaseAudioEffects" -> {
                     releaseEffects()
@@ -153,9 +162,12 @@ class MainActivity : AudioServiceActivity() {
                     val reverb = call.argument<Double>("reverb") ?: 0.0
                     val speed = call.argument<Double>("speed") ?: 1.0
                     val pitch = call.argument<Double>("pitch") ?: 1.0
+                    val eightD = call.argument<Double>("eightD") ?: 0.0
+                    val eightDSpeed = call.argument<Double>("eightDSpeed") ?: 1.0
+                    val eightDSpace = call.argument<Double>("eightDSpace") ?: 0.75
                     Thread {
                         runCatching {
-                            saveToDownloads(sourcePath, displayName, mimeType, applyEffects, bass, reverb, speed, pitch)
+                            saveToDownloads(sourcePath, displayName, mimeType, applyEffects, bass, reverb, speed, pitch, eightD, eightDSpeed, eightDSpace)
                         }.onSuccess { saved ->
                             mainHandler.post { result.success(saved) }
                         }.onFailure { error ->
@@ -241,13 +253,25 @@ class MainActivity : AudioServiceActivity() {
         }
     }
 
-    private fun applyEffects(sessionId: Int, bass: Double, reverb: Double, forceRecreate: Boolean = false, playing: Boolean = true): Map<String, Any> {
+    private fun applyEffects(
+        sessionId: Int,
+        bass: Double,
+        reverb: Double,
+        eightD: Double = 0.0,
+        eightDSpeed: Double = 1.0,
+        eightDSpace: Double = 0.75,
+        forceRecreate: Boolean = false,
+        playing: Boolean = true
+    ): Map<String, Any> {
         if (sessionId <= 0) return mapOf("success" to false)
 
         val normalizedBass = bass.coerceIn(0.0, 1.0)
         val normalizedReverb = reverb.coerceIn(0.0, 1.0)
+        val normalizedEightD = eightD.coerceIn(0.0, 1.0)
+        val safeEightDSpeed = eightDSpeed.coerceIn(0.5, 2.0)
+        val normalizedSpace = eightDSpace.coerceIn(0.0, 1.0)
 
-        if (normalizedBass > 0.001 || normalizedReverb > 0.001) {
+        if (normalizedBass > 0.001 || normalizedReverb > 0.001 || normalizedEightD > 0.001) {
             disableJustAudioOffloadForSession(sessionId)
         }
 
@@ -256,17 +280,19 @@ class MainActivity : AudioServiceActivity() {
             activeSessionId = sessionId
         }
 
-        // Always apply the actual slider reverb value directly. This prevents race conditions
-        // during pause/resume transitions where the values could be set out of order.
         val softwareApplied = setJustAudioSoftwareEffects(
             sessionId,
             normalizedBass.toFloat(),
-            normalizedReverb.toFloat()
+            normalizedReverb.toFloat(),
+            normalizedEightD.toFloat(),
+            safeEightDSpeed.toFloat(),
+            normalizedSpace.toFloat()
         )
 
         return mapOf(
             "bass" to (softwareApplied && normalizedBass > 0.001),
             "reverb" to (softwareApplied && normalizedReverb > 0.001),
+            "eightD" to (softwareApplied && normalizedEightD > 0.001),
             "software" to softwareApplied,
             "sessionId" to sessionId
         )
@@ -341,11 +367,26 @@ class MainActivity : AudioServiceActivity() {
         }.getOrDefault(false)
     }
 
-    private fun setJustAudioSoftwareEffects(sessionId: Int, bass: Float, reverb: Float): Boolean {
+    private fun setJustAudioSoftwareEffects(
+        sessionId: Int,
+        bass: Float,
+        reverb: Float,
+        eightD: Float = 0f,
+        eightDSpeed: Float = 1.0f,
+        eightDSpace: Float = 0.75f
+    ): Boolean {
         return runCatching {
             val cls = Class.forName("com.ryanheise.just_audio.AudioPlayer")
-            val m = cls.getMethod("setSoftwareEffectsForSession", Int::class.javaPrimitiveType, Float::class.javaPrimitiveType, Float::class.javaPrimitiveType)
-            m.invoke(null, sessionId, bass, reverb) as? Boolean ?: false
+            val m = cls.getMethod(
+                "setSoftwareEffectsForSession",
+                Int::class.javaPrimitiveType,
+                Float::class.javaPrimitiveType,
+                Float::class.javaPrimitiveType,
+                Float::class.javaPrimitiveType,
+                Float::class.javaPrimitiveType,
+                Float::class.javaPrimitiveType
+            )
+            m.invoke(null, sessionId, bass, reverb, eightD, eightDSpeed, eightDSpace) as? Boolean ?: false
         }.getOrDefault(false)
     }
 
@@ -357,7 +398,19 @@ class MainActivity : AudioServiceActivity() {
         }.getOrDefault(false)
     }
 
-    private fun saveToDownloads(sourcePath: String, displayName: String, mimeType: String, applyEffects: Boolean = false, bass: Double = 0.0, reverb: Double = 0.0, speed: Double = 1.0, pitch: Double = 1.0): String {
+    private fun saveToDownloads(
+        sourcePath: String,
+        displayName: String,
+        mimeType: String,
+        applyEffects: Boolean = false,
+        bass: Double = 0.0,
+        reverb: Double = 0.0,
+        speed: Double = 1.0,
+        pitch: Double = 1.0,
+        eightD: Double = 0.0,
+        eightDSpeed: Double = 1.0,
+        eightDSpace: Double = 0.75
+    ): String {
         val source = File(sourcePath)
         require(source.exists()) { "Source file does not exist" }
 
@@ -365,8 +418,12 @@ class MainActivity : AudioServiceActivity() {
         val normalizedReverb = reverb.coerceIn(0.0, 1.0)
         val safeSpeed = speed.coerceIn(0.5, 2.0)
         val safePitch = pitch.coerceIn(0.5, 2.0)
+        val normalizedEightD = eightD.coerceIn(0.0, 1.0)
+        val safeEightDSpeed = eightDSpeed.coerceIn(0.5, 2.0)
+        val normalizedSpace = eightDSpace.coerceIn(0.0, 1.0)
         val hasAnyEffect = normalizedBass > 0.001 ||
             normalizedReverb > 0.001 ||
+            normalizedEightD > 0.001 ||
             kotlin.math.abs(safeSpeed - 1.0) > 0.001 ||
             kotlin.math.abs(safePitch - 1.0) > 0.001
 
@@ -383,7 +440,10 @@ class MainActivity : AudioServiceActivity() {
                         normalizedBass.toFloat(),
                         normalizedReverb.toFloat(),
                         safeSpeed.toFloat(),
-                        safePitch.toFloat()
+                        safePitch.toFloat(),
+                        normalizedEightD.toFloat(),
+                        safeEightDSpeed.toFloat(),
+                        normalizedSpace.toFloat()
                     )
                     output.exists() && output.length() > 1024
                 }.onFailure { err ->
@@ -394,7 +454,9 @@ class MainActivity : AudioServiceActivity() {
                 if (fastExportOk) {
                     output
                 } else {
-                    exportWithFfmpegFallback(source, output, normalizedBass, normalizedReverb, safeSpeed, safePitch)
+                    exportWithFfmpegFallback(
+                        source, output, normalizedBass, normalizedReverb, safeSpeed, safePitch, normalizedEightD, safeEightDSpeed, normalizedSpace
+                    )
                 }
             } else {
                 source
@@ -439,24 +501,36 @@ class MainActivity : AudioServiceActivity() {
         bass: Double,
         reverb: Double,
         speed: Double,
-        pitch: Double
+        pitch: Double,
+        eightD: Double = 0.0,
+        eightDSpeed: Double = 1.0,
+        eightDSpace: Double = 0.75
     ): File {
         val filters = mutableListOf<String>()
         filters.add("aresample=44100")
-        if (bass > 0.001) {
-            val gainDb = 20.0 * kotlin.math.log10(1.0 + (Math.exp(1.4 * bass) - 1.0) * 0.65)
+        val effBass = (bass + (if (eightD > 0.001) eightDSpace * 0.14 else 0.0)).coerceIn(0.0, 1.0)
+        if (effBass > 0.001) {
+            val gainDb = 20.0 * kotlin.math.log10(1.0 + (Math.exp(1.4 * effBass) - 1.0) * 0.65)
             filters.add("lowshelf=f=120:t=q:w=0.707:g=${ff(gainDb)}")
         }
-        if (reverb > 0.001) {
-            val dry = (1.0 - reverb * 0.25).coerceIn(0.4, 1.0)
-            val wetScale = reverb * 0.52
+        if (eightD > 0.001) {
+            val widen = (1.0 + 0.68 * eightD).coerceIn(1.0, 2.0)
+            filters.add("extrastereo=m=${ff(widen)}")
+            val hz = (0.12 * eightDSpeed).coerceIn(0.05, 1.0)
+            val amt = (0.36 * eightD).coerceIn(0.05, 0.50)
+            filters.add("apulsator=mode=sine:hz=${ff(hz)}:amount=${ff(amt)}:width=1.0:offset_l=0:offset_r=0.5")
+        }
+        val effectiveReverb = kotlin.math.max(reverb, if (eightD > 0.001) eightDSpace * 0.42 else 0.0)
+        if (effectiveReverb > 0.001) {
+            val dry = (1.0 - effectiveReverb * 0.18).coerceIn(0.5, 1.0)
+            val wetScale = effectiveReverb * 0.44
             filters.add(
-                "aecho=0.80:${ff(dry)}:" +
-                    "33|67|123|197:" +
-                    "${ff(wetScale * 0.40)}|" +
+                "aecho=0.82:${ff(dry)}:" +
+                    "19|43|89|149:" +
+                    "${ff(wetScale * 0.36)}|" +
                     "${ff(wetScale * 0.28)}|" +
-                    "${ff(wetScale * 0.19)}|" +
-                    ff(wetScale * 0.13)
+                    "${ff(wetScale * 0.20)}|" +
+                    ff(wetScale * 0.14)
             )
         }
         if (kotlin.math.abs(pitch - 1.0) > 0.001) {

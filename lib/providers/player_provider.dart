@@ -17,6 +17,7 @@ import '../services/download_service.dart';
 import '../services/musico_audio_handler.dart';
 import '../services/playback_db_service.dart';
 import '../services/storage_service.dart';
+import '../services/web_audio_effects.dart';
 import '../services/youtube_account_service.dart';
 import 'account_provider.dart';
 
@@ -116,6 +117,12 @@ class PlayerProvider extends ChangeNotifier {
 
   // Environmental reverb intensity level (0.0 to 1.0).
   double _reverb = 0.0;
+
+  // Live concert 8D spatial surround toggle, depth (0.0 to 1.0), orbit speed (0.5x to 2.0x), and concert space (0.0 to 1.0).
+  bool _eightDEnabled = false;
+  double _eightDDepth = 0.80;
+  double _eightDSpeed = 1.0;
+  double _eightDSpace = 0.75;
 
   // When true, allows independent pitch control without changing playback speed.
   bool _pitchEnabled = false;
@@ -225,6 +232,11 @@ class PlayerProvider extends ChangeNotifier {
   double get pitch => _pitch;
   double get bass => _bass;
   double get reverb => _reverb;
+  bool get eightDEnabled => _eightDEnabled;
+  double get eightDDepth => _eightDDepth;
+  double get eightDSpeed => _eightDSpeed;
+  double get eightDSpace => _eightDSpace;
+  double get _effectiveEightD => _eightDEnabled ? _eightDDepth : 0.0;
   bool get pitchEnabled => _pitchEnabled;
   bool get shuffleOn => _shuffleOn;
   bool get repeatOne => _repeatOne;
@@ -541,7 +553,20 @@ class PlayerProvider extends ChangeNotifier {
     double? speedOverride,
     double? pitchOverride,
   }) async {
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    if (kIsWeb) {
+      await syncWebAudioEffects(
+        bass: _bass,
+        reverb: _reverb,
+        speed: speedOverride ?? _speed,
+        pitch: pitchOverride ?? _effectivePitch,
+        pitchEnabled: _pitchEnabled,
+        eightD: _effectiveEightD,
+        eightDSpeed: _eightDSpeed,
+        eightDSpace: _eightDSpace,
+      );
+      return;
+    }
+    if (defaultTargetPlatform != TargetPlatform.android) return;
     try {
       await _webPlayerChannel.invokeMethod<void>('setEffects', <String, dynamic>{
         'bass': _bass,
@@ -549,6 +574,9 @@ class PlayerProvider extends ChangeNotifier {
         'speed': speedOverride ?? _speed,
         'pitch': pitchOverride ?? _effectivePitch,
         'pitchEnabled': _pitchEnabled,
+        'eightD': _effectiveEightD,
+        'eightDSpeed': _eightDSpeed,
+        'eightDSpace': _eightDSpace,
       });
     } catch (_) {}
   }
@@ -600,6 +628,9 @@ class PlayerProvider extends ChangeNotifier {
         'speed': _speed,
         'pitch': _effectivePitch,
         'pitchEnabled': _pitchEnabled,
+        'eightD': _effectiveEightD,
+        'eightDSpeed': _eightDSpeed,
+        'eightDSpace': _eightDSpace,
         'volume': 1.0,
       });
     } catch (e) {
@@ -1144,6 +1175,7 @@ class PlayerProvider extends ChangeNotifier {
   }
 
   Future<bool> _hasWorkingInternet() async {
+    if (kIsWeb) return true;
     try {
       if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
         final connected =
@@ -1418,7 +1450,9 @@ class PlayerProvider extends ChangeNotifier {
     // Load audio stream into the player engine with timeout safeguard.
     await _player
         .setAudioSource(audioSource, initialPosition: initialPosition)
-        .timeout(prefetchQueue ? _streamLoadTimeout : _localLoadTimeout);
+        .timeout(prefetchQueue
+            ? (kIsWeb ? const Duration(seconds: 20) : _streamLoadTimeout)
+            : _localLoadTimeout);
 
     if (requestId != _playRequestId) return;
 
@@ -1449,7 +1483,9 @@ class PlayerProvider extends ChangeNotifier {
   // Wraps a remote stream URL in an AudioSource with MediaItem metadata for lock screen and notification controls.
   Future<AudioSource> _audioSourceFor(Song song, String streamUrl,
       {AccountProvider? account, Map<String, String>? customHeaders}) async {
-    final headers = customHeaders ?? await _headersFor(song, account: account);
+    final headers = kIsWeb
+        ? null
+        : (customHeaders ?? await _headersFor(song, account: account));
     final art = song.bestThumbnailUrl;
     return AudioSource.uri(Uri.parse(streamUrl),
         headers: headers,
@@ -1586,6 +1622,7 @@ class PlayerProvider extends ChangeNotifier {
 
   // Verifies whether a song exists on local storage as a valid downloaded file.
   Future<String?> _validDownloadPath(Song song) async {
+    if (kIsWeb) return null;
     final key = _songKey(song);
     var path = _downloadPaths[key] ?? await storage.getDownloadPath(song);
     if (path == null || path.isEmpty) return null;
@@ -1606,6 +1643,13 @@ class PlayerProvider extends ChangeNotifier {
   // Applies active speed and pitch configurations to the active playback engine.
   Future<void> _applyTempo() async {
     if (_activeEngineIsWeb) {
+      await _syncWebEffects();
+      return;
+    }
+    if (kIsWeb) {
+      try {
+        await _player.setSpeed(_speed);
+      } catch (_) {}
       await _syncWebEffects();
       return;
     }
@@ -2002,8 +2046,12 @@ class PlayerProvider extends ChangeNotifier {
           pitchOverride: _pitchEnabled ? _pitch : shuttleSpeed,
         );
       } else {
-        await _player.setSpeed(shuttleSpeed);
-        await _player.setPitch(_pitchEnabled ? _pitch : shuttleSpeed);
+        try {
+          await _player.setSpeed(shuttleSpeed);
+          if (!kIsWeb) {
+            await _player.setPitch(_pitchEnabled ? _pitch : shuttleSpeed);
+          }
+        } catch (_) {}
       }
     }
     if (_activeEngineIsWeb) {
@@ -2026,11 +2074,11 @@ class PlayerProvider extends ChangeNotifier {
   }
 
   // Sets bass boost intensity level (clamped between 0.0 off and 1.0 maximum).
-  // Sends updated values to native Android audio effects or Web Audio DSP graph.
+  // Sends updated values to native Android/iOS audio effects or Web Audio DSP graph.
   Future<void> setBass(double value) async {
     _markUserInteraction();
     _bass = value.clamp(0.0, 1.0).toDouble();
-    if (_activeEngineIsWeb) {
+    if (kIsWeb || _activeEngineIsWeb) {
       await _syncWebEffects();
     } else {
       await _syncAndroidAudioEffects();
@@ -2039,11 +2087,65 @@ class PlayerProvider extends ChangeNotifier {
   }
 
   // Sets environmental reverb level (clamped between 0.0 dry and 1.0 wet).
-  // Sends updated values to native Android audio effects or Web Audio DSP graph.
+  // Sends updated values to native Android/iOS audio effects or Web Audio DSP graph.
   Future<void> setReverb(double value) async {
     _markUserInteraction();
     _reverb = value.clamp(0.0, 1.0).toDouble();
-    if (_activeEngineIsWeb) {
+    if (kIsWeb || _activeEngineIsWeb) {
+      await _syncWebEffects();
+    } else {
+      await _syncAndroidAudioEffects();
+    }
+    _notifyUiOnly();
+  }
+
+  // Toggles live concert 8D spatial audio. When turned ON, snaps sliders to
+  // concert defaults (80% depth, 1.0x / ~8.3s orbit, 75% concert space).
+  Future<void> setEightDEnabled(bool enabled) async {
+    _markUserInteraction();
+    _eightDEnabled = enabled;
+    if (enabled) {
+      _eightDDepth = 0.80;
+      _eightDSpeed = 1.0;
+      _eightDSpace = 0.75;
+    }
+    if (kIsWeb || _activeEngineIsWeb) {
+      await _syncWebEffects();
+    } else {
+      await _syncAndroidAudioEffects();
+    }
+    _notifyUiOnly();
+  }
+
+  // Sets 8D spatial depth (0.0 = center, 1.0 = full surround orbit).
+  Future<void> setEightDDepth(double value) async {
+    _markUserInteraction();
+    _eightDDepth = value.clamp(0.0, 1.0).toDouble();
+    if (kIsWeb || _activeEngineIsWeb) {
+      await _syncWebEffects();
+    } else {
+      await _syncAndroidAudioEffects();
+    }
+    _notifyUiOnly();
+  }
+
+  // Sets 8D orbit speed multiplier (0.5x = ~16.7s slow drift, 1.0x = ~8.3s smooth concert orbit, 2.0x = ~4.2s fast).
+  Future<void> setEightDSpeed(double value) async {
+    _markUserInteraction();
+    _eightDSpeed = value.clamp(0.5, 2.0).toDouble();
+    if (kIsWeb || _activeEngineIsWeb) {
+      await _syncWebEffects();
+    } else {
+      await _syncAndroidAudioEffects();
+    }
+    _notifyUiOnly();
+  }
+
+  // Sets live concert hall space (early reflections + damped arena hall + stage warmth).
+  Future<void> setEightDSpace(double value) async {
+    _markUserInteraction();
+    _eightDSpace = value.clamp(0.0, 1.0).toDouble();
+    if (kIsWeb || _activeEngineIsWeb) {
       await _syncWebEffects();
     } else {
       await _syncAndroidAudioEffects();
@@ -2101,6 +2203,33 @@ class PlayerProvider extends ChangeNotifier {
     _exportingKeys.add(key);
     notifyListeners();
     try {
+      final hasEffectsToApply = applyEffects &&
+          (_bass > 0.001 ||
+              _reverb > 0.001 ||
+              _effectiveEightD > 0.001 ||
+              (_speed - 1.0).abs() > 0.001 ||
+              (_effectivePitch - 1.0).abs() > 0.001);
+      // On Web, render effects via OfflineAudioContext (requires CORS-allowed stream URL).
+      if (kIsWeb) {
+        final streamInfo = await ApiService.getStreamUrls(song.id, song.source);
+        final url = streamInfo.isNotEmpty ? streamInfo.first : null;
+        if (url == null || url.isEmpty) return null;
+        final safeBase = song.title.replaceAll(RegExp(r'[^a-zA-Z0-9._ -]'), '_');
+        final outName = hasEffectsToApply
+            ? '${safeBase}_16d_applied.wav'
+            : '$safeBase.wav';
+        return await exportWebAudioWithEffects(
+          url: url,
+          fileName: outName,
+          bass: applyEffects ? _bass : 0.0,
+          reverb: applyEffects ? _reverb : 0.0,
+          speed: applyEffects ? _speed : 1.0,
+          pitch: applyEffects ? _effectivePitch : 1.0,
+          eightD: applyEffects ? _effectiveEightD : 0.0,
+          eightDSpeed: _eightDSpeed,
+          eightDSpace: _eightDSpace,
+        );
+      }
       // Ensure the song has been downloaded locally first.
       var localPath = await _validDownloadPath(song);
       if (localPath == null) {
@@ -2115,30 +2244,28 @@ class PlayerProvider extends ChangeNotifier {
       }
       final sourcePath = localPath;
       var fileName = _deviceFileName(song, sourcePath);
-      final hasEffectsToApply = applyEffects &&
-          (_bass > 0.001 ||
-              _reverb > 0.001 ||
-              (_speed - 1.0).abs() > 0.001 ||
-              (_effectivePitch - 1.0).abs() > 0.001);
       // Append '_applied.m4a' when exported with custom sound effects since offline render outputs AAC/M4A.
       if (applyEffects) {
         final nameParts = fileName.split('.');
         if (nameParts.length > 1) {
           final ext = nameParts.removeLast();
           final finalExt = hasEffectsToApply &&
-                  defaultTargetPlatform == TargetPlatform.android
+                  (defaultTargetPlatform == TargetPlatform.android ||
+                      defaultTargetPlatform == TargetPlatform.iOS)
               ? 'm4a'
               : ext;
           fileName = '${nameParts.join('.')}_applied.$finalExt';
         } else {
           fileName = hasEffectsToApply &&
-                  defaultTargetPlatform == TargetPlatform.android
+                  (defaultTargetPlatform == TargetPlatform.android ||
+                      defaultTargetPlatform == TargetPlatform.iOS)
               ? '${fileName}_applied.m4a'
               : '${fileName}_applied';
         }
       }
-      // On Android, use the native files channel to insert the track into MediaStore Downloads.
-      if (defaultTargetPlatform == TargetPlatform.android) {
+      // On Android and iOS, invoke the native files channel for export (Android MediaStore / iOS Documents).
+      if (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS) {
         return await _filesChannel.invokeMethod<String>('saveToDownloads', {
           'sourcePath': sourcePath,
           'displayName': fileName,
@@ -2148,6 +2275,9 @@ class PlayerProvider extends ChangeNotifier {
           'reverb': _reverb,
           'speed': _speed,
           'pitch': _effectivePitch,
+          'eightD': _effectiveEightD,
+          'eightDSpeed': _eightDSpeed,
+          'eightDSpace': _eightDSpace,
         });
       }
       // On Desktop (Windows/macOS/Linux), copy file directly to user's Downloads folder.
@@ -2178,10 +2308,22 @@ class PlayerProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  // Synchronizes equalizer, bass, and reverb settings with the native Android audio session.
+  // Synchronizes equalizer, bass, reverb, and 16D 8D settings with the native Android/iOS audio session.
   // Includes a retry mechanism if the native audio session ID has not finished initializing.
   Future<void> _syncAndroidAudioEffects(
       {bool forceRecreate = false, bool? playingOverride}) async {
+    if (kIsWeb) {
+      await _syncWebEffects();
+      return;
+    }
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      await _syncEffectsWithId(
+        0,
+        forceRecreate: forceRecreate,
+        playingOverride: playingOverride,
+      );
+      return;
+    }
     if (defaultTargetPlatform != TargetPlatform.android) return;
     final sessionId = _player.androidAudioSessionId;
     // If the audio session ID isn't available yet, retry after 300ms.
@@ -2205,7 +2347,7 @@ class PlayerProvider extends ChangeNotifier {
     );
   }
 
-  // Invokes the platform channel method 'setAudioEffects' to configure Android Equalizer and BassBoost.
+  // Invokes the platform channel method 'setAudioEffects' to configure native Bass, Reverb, and 16D 8D Audio.
   Future<void> _syncEffectsWithId(int sessionId,
       {bool forceRecreate = false, bool? playingOverride}) async {
     try {
@@ -2214,12 +2356,15 @@ class PlayerProvider extends ChangeNotifier {
         'sessionId': sessionId,
         'bass': _bass,
         'reverb': _reverb,
+        'eightD': _effectiveEightD,
+        'eightDSpeed': _eightDSpeed,
+        'eightDSpace': _eightDSpace,
         'forceRecreate': forceRecreate,
         'playing': playingOverride ?? _isPlaying,
       });
       debugPrint('Audio effects sync result: $result');
     } catch (e) {
-      debugPrint('Android audio effects unavailable: $e');
+      debugPrint('Native audio effects unavailable: $e');
     }
   }
 

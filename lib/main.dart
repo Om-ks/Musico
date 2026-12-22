@@ -484,14 +484,14 @@ class _AboutDrawerState extends State<_AboutDrawer> {
                           ),
                           icon: const Icon(Icons.open_in_new_rounded, size: 18),
                           label: const Text(
-                            'Visit GitHub Repo',
+                            'Visit GitHub Releases',
                             style: TextStyle(
                               fontWeight: FontWeight.w800,
                               fontSize: 12.5,
                             ),
                           ),
                           onPressed: () async {
-                            const url = 'https://github.com/Om-ks/Musico';
+                            const url = 'https://github.com/Om-ks/Musico/releases';
                             try {
                               await const MethodChannel('musico/device_files')
                                   .invokeMethod<bool>('openUrl', {'url': url});

@@ -222,6 +222,9 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
     private var speed: Double = 1.0
     private var pitch: Double = 1.0
     private var pitchEnabled: Boolean = false
+    private var eightD: Double = 0.0
+    private var eightDSpeed: Double = 1.0
+    private var eightDSpace: Double = 0.75
     private var volume: Double = 1.0
     private var disposed: Boolean = false
 
@@ -721,6 +724,9 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
         speed: Double,
         pitch: Double,
         pitchEnabled: Boolean,
+        eightD: Double = 0.0,
+        eightDSpeed: Double = 1.0,
+        eightDSpace: Double = 0.75,
         volume: Double = 1.0,
     ) {
         mainHandler.post {
@@ -734,6 +740,9 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
             this.speed = speed.coerceIn(0.5, 2.0)
             this.pitch = pitch.coerceIn(0.5, 2.0)
             this.pitchEnabled = pitchEnabled
+            this.eightD = eightD.coerceIn(0.0, 1.0)
+            this.eightDSpeed = eightDSpeed.coerceIn(0.5, 2.0)
+            this.eightDSpace = eightDSpace.coerceIn(0.0, 1.0)
             this.volume = volume.coerceIn(0.0, 1.0)
 
             val view = ensureWebView()
@@ -810,6 +819,9 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
         speed: Double,
         pitch: Double,
         pitchEnabled: Boolean,
+        eightD: Double = 0.0,
+        eightDSpeed: Double = 1.0,
+        eightDSpace: Double = 0.75,
     ) {
         mainHandler.post {
             this.bass = bass.coerceIn(0.0, 1.0)
@@ -817,6 +829,9 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
             this.speed = speed.coerceIn(0.5, 2.0)
             this.pitch = pitch.coerceIn(0.5, 2.0)
             this.pitchEnabled = pitchEnabled
+            this.eightD = eightD.coerceIn(0.0, 1.0)
+            this.eightDSpeed = eightDSpeed.coerceIn(0.5, 2.0)
+            this.eightDSpace = eightDSpace.coerceIn(0.0, 1.0)
             syncConfigToJs(webView)
         }
     }
@@ -851,7 +866,7 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
         if (view == null || activeSongId.isEmpty()) return
         val js = String.format(
             Locale.US,
-            "window.__musico && window.__musico.configure(%s, %.4f, %.4f, %.4f, %.4f, %s, %d, %s, %.4f);",
+            "window.__musico && window.__musico.configure(%s, %.4f, %.4f, %.4f, %.4f, %s, %d, %s, %.4f, %.4f, %.4f, %.4f);",
             quoteJs(activeSongId),
             bass,
             reverb,
@@ -860,7 +875,10 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
             if (pitchEnabled) "true" else "false",
             targetInitialSeekMs,
             if (desiredPlaying) "true" else "false",
-            volume
+            volume,
+            eightD,
+            eightDSpeed,
+            eightDSpace
         )
         view.evaluateJavascript(js, null)
     }
@@ -882,6 +900,9 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
             initialSeekMs = targetInitialSeekMs,
             desiredPlaying = desiredPlaying,
             volume = volume,
+            eightD = eightD,
+            eightDSpeed = eightDSpeed,
+            eightDSpace = eightDSpace,
         )
         view.evaluateJavascript(script, null)
     }
@@ -925,10 +946,13 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
         initialSeekMs: Long,
         desiredPlaying: Boolean,
         volume: Double,
+        eightD: Double,
+        eightDSpeed: Double,
+        eightDSpace: Double,
     ): String {
         val initConfig = String.format(
             Locale.US,
-            "{songId:%s,bass:%.4f,reverb:%.4f,speed:%.4f,pitch:%.4f,pitchEnabled:%s,initialSeekMs:%d,desiredPlaying:%s,volume:%.4f}",
+            "{songId:%s,bass:%.4f,reverb:%.4f,speed:%.4f,pitch:%.4f,pitchEnabled:%s,initialSeekMs:%d,desiredPlaying:%s,volume:%.4f,eightD:%.4f,eightDSpeed:%.4f,eightDSpace:%.4f}",
             quoteJs(songId),
             bass,
             reverb,
@@ -938,12 +962,15 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
             initialSeekMs,
             if (desiredPlaying) "true" else "false",
             volume,
+            eightD,
+            eightDSpeed,
+            eightDSpace,
         )
         return """
 (function() {
   var cfg = $initConfig;
   if (window.__musicoInstalled) {
-    window.__musico.configure(cfg.songId, cfg.bass, cfg.reverb, cfg.speed, cfg.pitch, cfg.pitchEnabled, cfg.initialSeekMs, cfg.desiredPlaying, cfg.volume);
+    window.__musico.configure(cfg.songId, cfg.bass, cfg.reverb, cfg.speed, cfg.pitch, cfg.pitchEnabled, cfg.initialSeekMs, cfg.desiredPlaying, cfg.volume, cfg.eightD, cfg.eightDSpeed, cfg.eightDSpace);
     return;
   }
   window.__musicoInstalled = true;
@@ -973,6 +1000,9 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
     speed: cfg.speed,
     pitch: cfg.pitch,
     pitchEnabled: cfg.pitchEnabled,
+    eightD: cfg.eightD || 0.0,
+    eightDSpeed: cfg.eightDSpeed || 1.0,
+    eightDSpace: (typeof cfg.eightDSpace === 'number') ? cfg.eightDSpace : 0.75,
     initialSeekMs: cfg.initialSeekMs,
     seekApplied: false,
     desiredPlaying: cfg.desiredPlaying,
@@ -988,6 +1018,19 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
     attachedEl: null,
     source: null,
     lowShelf: null,
+    headShadow: null,
+    delayL: null,
+    delayR: null,
+    haasOutGain: null,
+    panner: null,
+    mainLfo: null,
+    subLfo: null,
+    elevLfo: null,
+    panDepth: null,
+    panSubDepth: null,
+    itdDepthL: null,
+    itdDepthR: null,
+    shadowDepth: null,
     dryGain: null,
     wetGain: null,
     convolver: null,
@@ -1001,7 +1044,7 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
 
   function needsWebAudioEffects() {
     var pitchActive = state.pitchEnabled && Math.abs(state.pitch - 1.0) > 0.015;
-    return state.bass > 0.001 || state.reverb > 0.001 || pitchActive;
+    return state.bass > 0.001 || state.reverb > 0.001 || state.eightD > 0.001 || pitchActive;
   }
 
   function createWarmHallImpulse(ctx) {
@@ -1028,7 +1071,7 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
   }
 
   function routeGraph() {
-    if (!dsp.lowShelf || !dsp.dryGain || !dsp.convolver) return;
+    if (!dsp.lowShelf || !dsp.headShadow) return;
     try { dsp.lowShelf.disconnect(); } catch (_) {}
     if (dsp.pitchNode) {
       try { dsp.pitchNode.disconnect(); } catch (_) {}
@@ -1036,12 +1079,10 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
     var wantPitch = state.pitchEnabled && Math.abs(state.pitch - 1.0) > 0.015 && dsp.pitchNode;
     if (wantPitch) {
       dsp.lowShelf.connect(dsp.pitchNode);
-      dsp.pitchNode.connect(dsp.dryGain);
-      dsp.pitchNode.connect(dsp.convolver);
+      dsp.pitchNode.connect(dsp.headShadow);
       dsp.pitchRouted = true;
     } else {
-      dsp.lowShelf.connect(dsp.dryGain);
-      dsp.lowShelf.connect(dsp.convolver);
+      dsp.lowShelf.connect(dsp.headShadow);
       dsp.pitchRouted = false;
     }
   }
@@ -1093,8 +1134,36 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
       dsp.lowShelf.frequency.value = 130;
       dsp.lowShelf.Q.value = 0.75;
 
+      // 16D multi-orbit binaural stage: dual-LFO Lissajous pan + ITD + head shadow + 9ms Haas reflection
+      dsp.headShadow = dsp.ctx.createBiquadFilter();
+      dsp.headShadow.type = 'lowpass';
+      dsp.headShadow.frequency.value = 20000;
+      dsp.headShadow.Q.value = 0.65;
+
+      var splitter = dsp.ctx.createChannelSplitter(2);
+      var merger = dsp.ctx.createChannelMerger(2);
+      dsp.delayL = dsp.ctx.createDelay(0.05);
+      dsp.delayR = dsp.ctx.createDelay(0.05);
+      dsp.delayL.delayTime.value = 0.0;
+      dsp.delayR.delayTime.value = 0.0;
+
+      var haasL = dsp.ctx.createDelay(0.05);
+      var haasR = dsp.ctx.createDelay(0.05);
+      haasL.delayTime.value = 0.009;
+      haasR.delayTime.value = 0.009;
+      var haasMerge = dsp.ctx.createChannelMerger(2);
+      dsp.haasOutGain = dsp.ctx.createGain();
+      dsp.haasOutGain.gain.value = 0.0;
+
+      dsp.panner = dsp.ctx.createStereoPanner ? dsp.ctx.createStereoPanner() : null;
+      var postSpatial = dsp.panner || dsp.ctx.createGain();
+
       dsp.convolver = dsp.ctx.createConvolver();
       dsp.convolver.buffer = createWarmHallImpulse(dsp.ctx);
+      dsp.reverbHp = dsp.ctx.createBiquadFilter();
+      dsp.reverbHp.type = 'highpass';
+      dsp.reverbHp.frequency.value = 200;
+      dsp.reverbHp.Q.value = 0.7;
 
       dsp.dryGain = dsp.ctx.createGain();
       dsp.wetGain = dsp.ctx.createGain();
@@ -1108,11 +1177,61 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
 
       dsp.source.connect(dsp.lowShelf);
       routeGraph();
+      dsp.headShadow.connect(splitter);
+      splitter.connect(dsp.delayL, 0);
+      splitter.connect(dsp.delayR, 1);
+      dsp.delayL.connect(merger, 0, 0);
+      dsp.delayR.connect(merger, 0, 1);
+      dsp.delayL.connect(haasL);
+      dsp.delayR.connect(haasR);
+      haasR.connect(haasMerge, 0, 0);
+      haasL.connect(haasMerge, 0, 1);
+      haasMerge.connect(dsp.haasOutGain);
+      merger.connect(postSpatial);
+      dsp.haasOutGain.connect(postSpatial);
+      postSpatial.connect(dsp.dryGain);
+      postSpatial.connect(dsp.reverbHp);
+      dsp.reverbHp.connect(dsp.convolver);
       dsp.convolver.connect(dsp.wetGain);
       dsp.dryGain.connect(dsp.compressor);
       dsp.wetGain.connect(dsp.compressor);
       dsp.compressor.connect(dsp.masterGain);
       dsp.masterGain.connect(dsp.ctx.destination);
+
+      dsp.mainLfo = dsp.ctx.createOscillator();
+      dsp.mainLfo.type = 'sine';
+      dsp.mainLfo.frequency.value = 0.14;
+      dsp.subLfo = dsp.ctx.createOscillator();
+      dsp.subLfo.type = 'sine';
+      dsp.subLfo.frequency.value = 0.07;
+      dsp.elevLfo = dsp.ctx.createOscillator();
+      dsp.elevLfo.type = 'sine';
+      dsp.elevLfo.frequency.value = 0.052;
+      dsp.panDepth = dsp.ctx.createGain();
+      dsp.panDepth.gain.value = 0.0;
+      dsp.panSubDepth = dsp.ctx.createGain();
+      dsp.panSubDepth.gain.value = 0.0;
+      dsp.itdDepthL = dsp.ctx.createGain();
+      dsp.itdDepthL.gain.value = 0.0;
+      dsp.itdDepthR = dsp.ctx.createGain();
+      dsp.itdDepthR.gain.value = 0.0;
+      dsp.shadowDepth = dsp.ctx.createGain();
+      dsp.shadowDepth.gain.value = 0.0;
+      dsp.mainLfo.connect(dsp.panDepth);
+      dsp.subLfo.connect(dsp.panSubDepth);
+      if (dsp.panner) {
+        dsp.panDepth.connect(dsp.panner.pan);
+        dsp.panSubDepth.connect(dsp.panner.pan);
+      }
+      dsp.mainLfo.connect(dsp.itdDepthL);
+      dsp.mainLfo.connect(dsp.itdDepthR);
+      dsp.itdDepthL.connect(dsp.delayL.delayTime);
+      dsp.itdDepthR.connect(dsp.delayR.delayTime);
+      dsp.elevLfo.connect(dsp.shadowDepth);
+      dsp.shadowDepth.connect(dsp.headShadow.frequency);
+      dsp.mainLfo.start();
+      dsp.subLfo.start();
+      dsp.elevLfo.start();
 
       state.lastAppliedKey = '';
       if (state.pitchEnabled && Math.abs(state.pitch - 1.0) > 0.015) {
@@ -1130,6 +1249,9 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
         state.pitchEnabled ? 1 : 0,
         state.bass,
         state.reverb,
+        state.eightD,
+        state.eightDSpeed,
+        state.eightDSpace,
         state.volume,
         dsp.source ? 1 : 0,
         dsp.pitchNode ? 1 : 0
@@ -1153,14 +1275,49 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
       }
 
       if (dsp.lowShelf) {
-        var b = state.bass;
+        var e = Math.max(0, Math.min(1, state.eightD || 0));
+        var sp = e > 0.001 ? Math.max(0, Math.min(1, state.eightDSpace || 0)) : 0;
+        var b = Math.min(1.0, (state.bass || 0) + sp * 0.14);
         var gainDb = b > 0.001 ? (b * 15.0) : 0.0;
         dsp.lowShelf.gain.value = gainDb;
       }
+      if (dsp.ctx && dsp.mainLfo && dsp.subLfo && dsp.elevLfo) {
+        var now = dsp.ctx.currentTime;
+        var e = Math.max(0, Math.min(1, state.eightD || 0));
+        var eSpd = Math.max(0.5, Math.min(2.0, state.eightDSpeed || 1.0));
+        var sp = e > 0.001 ? Math.max(0, Math.min(1, state.eightDSpace || 0)) : 0;
+        var baseHz = 0.12 * eSpd;
+        dsp.mainLfo.frequency.setTargetAtTime(baseHz, now, 0.05);
+        dsp.subLfo.frequency.setTargetAtTime(baseHz * 0.5, now, 0.05);
+        dsp.elevLfo.frequency.setTargetAtTime(baseHz * 0.37, now, 0.05);
+        if (e > 0.001) {
+          dsp.panDepth.gain.setTargetAtTime(0.30 * e, now, 0.05);
+          dsp.panSubDepth.gain.setTargetAtTime(0.08 * e, now, 0.05);
+          dsp.delayL.delayTime.setTargetAtTime(0.00038, now, 0.04);
+          dsp.delayR.delayTime.setTargetAtTime(0.00038, now, 0.04);
+          dsp.itdDepthL.gain.setTargetAtTime(0.00036 * e, now, 0.04);
+          dsp.itdDepthR.gain.setTargetAtTime(-0.00036 * e, now, 0.04);
+          dsp.headShadow.frequency.setTargetAtTime(5200 - 1500 * e, now, 0.06);
+          dsp.shadowDepth.gain.setTargetAtTime(2000 * e, now, 0.06);
+          dsp.haasOutGain.gain.setTargetAtTime((0.12 + 0.22 * sp) * e, now, 0.05);
+        } else {
+          dsp.panDepth.gain.setTargetAtTime(0.0, now, 0.05);
+          dsp.panSubDepth.gain.setTargetAtTime(0.0, now, 0.05);
+          dsp.delayL.delayTime.setTargetAtTime(0.0, now, 0.04);
+          dsp.delayR.delayTime.setTargetAtTime(0.0, now, 0.04);
+          dsp.itdDepthL.gain.setTargetAtTime(0.0, now, 0.04);
+          dsp.itdDepthR.gain.setTargetAtTime(0.0, now, 0.04);
+          dsp.headShadow.frequency.setTargetAtTime(20000, now, 0.06);
+          dsp.shadowDepth.gain.setTargetAtTime(0.0, now, 0.06);
+          dsp.haasOutGain.gain.setTargetAtTime(0.0, now, 0.05);
+        }
+      }
       if (dsp.dryGain && dsp.wetGain) {
-        var r = state.reverb;
-        dsp.dryGain.gain.value = r > 0.001 ? Math.max(0.55, 1.0 - r * 0.28) : 1.0;
-        dsp.wetGain.gain.value = r > 0.001 ? (r * 1.15) : 0.0;
+        var e2 = Math.max(0, Math.min(1, state.eightD || 0));
+        var sp2 = e2 > 0.001 ? Math.max(0, Math.min(1, state.eightDSpace || 0)) : 0;
+        var r = Math.max(state.reverb, sp2 * 0.42);
+        dsp.dryGain.gain.value = r > 0.001 ? Math.max(0.60, 1.0 - r * 0.18) : 1.0;
+        dsp.wetGain.gain.value = r > 0.001 ? (r * 0.88) : 0.0;
       }
       var wantPitch = state.pitchEnabled && Math.abs(state.pitch - 1.0) > 0.015;
       if (wantPitch) {
@@ -1268,7 +1425,7 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
   }
 
   window.__musico = {
-    configure: function(songId, bass, reverb, speed, pitch, pitchEnabled, initialSeekMs, desiredPlaying, volume) {
+    configure: function(songId, bass, reverb, speed, pitch, pitchEnabled, initialSeekMs, desiredPlaying, volume, eightD, eightDSpeed, eightDSpace) {
       var changedSong = state.songId !== songId;
       state.songId = songId;
       state.bass = bass;
@@ -1276,6 +1433,9 @@ registerProcessor('musico-pitch', MusicoPitchProcessor);
       state.speed = speed;
       state.pitch = pitch;
       state.pitchEnabled = pitchEnabled;
+      state.eightD = (typeof eightD === 'number') ? eightD : state.eightD;
+      state.eightDSpeed = (typeof eightDSpeed === 'number') ? eightDSpeed : state.eightDSpeed;
+      state.eightDSpace = (typeof eightDSpace === 'number') ? eightDSpace : state.eightDSpace;
       state.volume = volume;
       if (changedSong) {
         state.initialSeekMs = initialSeekMs;

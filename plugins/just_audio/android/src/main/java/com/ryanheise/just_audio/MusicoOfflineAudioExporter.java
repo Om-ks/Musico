@@ -32,6 +32,31 @@ public final class MusicoOfflineAudioExporter {
             float reverb,
             float speed,
             float pitch) throws Exception {
+        exportWithEffects(sourcePath, outputPath, bass, reverb, speed, pitch, 0f, 1.0f, 0.75f);
+    }
+
+    public static void exportWithEffects(
+            String sourcePath,
+            String outputPath,
+            float bass,
+            float reverb,
+            float speed,
+            float pitch,
+            float eightD,
+            float eightDSpeed) throws Exception {
+        exportWithEffects(sourcePath, outputPath, bass, reverb, speed, pitch, eightD, eightDSpeed, 0.75f);
+    }
+
+    public static void exportWithEffects(
+            String sourcePath,
+            String outputPath,
+            float bass,
+            float reverb,
+            float speed,
+            float pitch,
+            float eightD,
+            float eightDSpeed,
+            float eightDSpace) throws Exception {
         MediaExtractor extractor = new MediaExtractor();
         MediaCodec decoder = null;
         MediaCodec encoder = null;
@@ -112,7 +137,7 @@ public final class MusicoOfflineAudioExporter {
                     }
                     if (pipeline == null) {
                         pipeline = createPipeline(
-                                outputPath, sampleRate, channelCount, bass, reverb, speed, pitch);
+                                outputPath, sampleRate, channelCount, bass, reverb, speed, pitch, eightD, eightDSpeed, eightDSpace);
                         encoder = pipeline.encoder;
                         muxer = pipeline.muxer;
                     }
@@ -126,7 +151,7 @@ public final class MusicoOfflineAudioExporter {
                                         "Unsupported channel count for fast export: " + channelCount);
                             }
                             pipeline = createPipeline(
-                                    outputPath, sampleRate, channelCount, bass, reverb, speed, pitch);
+                                    outputPath, sampleRate, channelCount, bass, reverb, speed, pitch, eightD, eightDSpeed, eightDSpace);
                             encoder = pipeline.encoder;
                             muxer = pipeline.muxer;
                         }
@@ -148,8 +173,8 @@ public final class MusicoOfflineAudioExporter {
                 throw new IllegalStateException("Decoder produced no PCM frames");
             }
 
-            // Allow reverb delay lines to ring out cleanly at track end instead of cutting abruptly.
-            if (reverb > 0.001f) {
+            // Allow reverb delay lines (including 8D ambient shimmer) to ring out cleanly at track end.
+            if (reverb > 0.001f || eightD > 0.001f) {
                 int tailFrames = Math.max(1, (int) (sampleRate * 0.45f));
                 int tailBytes = tailFrames * channelCount * 2;
                 ByteBuffer silence = ByteBuffer.allocateDirect(tailBytes).order(ByteOrder.LITTLE_ENDIAN);
@@ -222,9 +247,12 @@ public final class MusicoOfflineAudioExporter {
             float bass,
             float reverb,
             float speed,
-            float pitch) throws Exception {
+            float pitch,
+            float eightD,
+            float eightDSpeed,
+            float eightDSpace) throws Exception {
         MusicoEffectsAudioProcessor effects = new MusicoEffectsAudioProcessor();
-        effects.setLevels(bass, reverb);
+        effects.setLevels(bass, reverb, eightD, eightDSpeed, eightDSpace);
 
         AudioProcessor.AudioFormat baseFormat = new AudioProcessor.AudioFormat(
                 sampleRate, channelCount, C.ENCODING_PCM_16BIT);

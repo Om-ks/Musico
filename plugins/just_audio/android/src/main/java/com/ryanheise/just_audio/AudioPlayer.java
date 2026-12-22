@@ -241,11 +241,21 @@ public class AudioPlayer implements MethodCallHandler, Player.Listener, Metadata
     }
 
     public static boolean setSoftwareEffectsForSession(int audioSessionId, float bass, float reverb) {
+        return setSoftwareEffectsForSession(audioSessionId, bass, reverb, 0f, 1.0f, 0.75f);
+    }
+
+    public static boolean setSoftwareEffectsForSession(
+            int audioSessionId, float bass, float reverb, float eightD, float eightDSpeed) {
+        return setSoftwareEffectsForSession(audioSessionId, bass, reverb, eightD, eightDSpeed, 0.75f);
+    }
+
+    public static boolean setSoftwareEffectsForSession(
+            int audioSessionId, float bass, float reverb, float eightD, float eightDSpeed, float eightDSpace) {
         ExoPlayer player = sessionPlayers.get(audioSessionId);
         MusicoEffectsAudioProcessor processor = sessionEffects.get(audioSessionId);
         if (player == null || processor == null) return false;
         disableAudioOffload(player);
-        processor.setLevels(bass, reverb);
+        processor.setLevels(bass, reverb, eightD, eightDSpeed, eightDSpace);
         return true;
     }
 

@@ -41,6 +41,570 @@
     For more details:
     * https://docs.flutter.dev/platform-integration/web/initialization
   -->
+  <script>
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.getRegistrations().then(function (regs) {
+        regs.forEach(function (r) { r.unregister(); });
+      }).catch(function () {});
+    }
+  </script>
+  <script>
+    (function () {
+      var isLocalHost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+      var proxyBase = window.MUSICO_CORS_PROXY || (isLocalHost ? (window.location.origin + '/proxy?url=') : '');
+      function rewriteUrl(raw) {
+        if (!proxyBase || typeof raw !== 'string') return raw;
+        if (raw.indexOf('http://') !== 0 && raw.indexOf('https://') !== 0) return raw;
+        if (raw.indexOf(window.location.origin) === 0) return raw;
+        if (raw.indexOf('/proxy?url=') !== -1) return raw;
+        return proxyBase + encodeURIComponent(raw);
+      }
+      window.MusicoWebProxy = { wrap: rewriteUrl };
+      if (proxyBase) {
+        if (window.fetch) {
+          var origFetch = window.fetch.bind(window);
+          window.fetch = function (input, init) {
+            try {
+              if (typeof input === 'string') {
+                input = rewriteUrl(input);
+              } else if (input && typeof input.url === 'string') {
+                var wrapped = rewriteUrl(input.url);
+                if (wrapped !== input.url) {
+                  input = new Request(wrapped, input);
+                }
+              }
+            } catch (_) {}
+            return origFetch(input, init);
+          };
+        }
+        if (window.XMLHttpRequest && XMLHttpRequest.prototype.open) {
+          var origOpen = XMLHttpRequest.prototype.open;
+          XMLHttpRequest.prototype.open = function (method, url) {
+            try {
+              if (typeof url === 'string') {
+                arguments[1] = rewriteUrl(url);
+              }
+            } catch (_) {}
+            return origOpen.apply(this, arguments);
+          };
+        }
+      }
+    })();
+  </script>
+  <script>
+    (function () {
+      var state = {
+        bass: 0.0,
+        reverb: 0.0,
+        speed: 1.0,
+        pitch: 1.0,
+        pitchEnabled: false,
+        eightD: 0.0,
+        eightDSpeed: 1.0,
+        eightDSpace: 0.75,
+        lastCorsBlocked: false
+      };
+      var audioCtx = null;
+      var hookedMap = new WeakMap();
+      var trackedEls = new Set();
+      var observerStarted = false;
+      var playHookInstalled = false;
+
+      function needsDsp() {
+        var pitchActive = state.pitchEnabled && Math.abs(state.pitch - 1.0) > 0.015;
+        return state.bass > 0.001 || state.reverb > 0.001 || state.eightD > 0.001 || pitchActive;
+      }
+
+      var PITCH_WORKLET_CODE = [
+        'class MusicoPitchProcessor extends AudioWorkletProcessor {',
+        '  static get parameterDescriptors() { return [{ name: "ratio", defaultValue: 1.0, minValue: 0.25, maxValue: 4.0 }]; }',
+        '  constructor() {',
+        '    super(); this.len = 16384; this.grain = 4096;',
+        '    this.rL = new Float32Array(this.len); this.rR = new Float32Array(this.len);',
+        '    this.w = 0; this.ph = 0;',
+        '  }',
+        '  process(inputs, outputs, parameters) {',
+        '    var inp = inputs[0], out = outputs[0];',
+        '    if (!inp || !inp.length || !out || !out.length) return true;',
+        '    var inL = inp[0], inR = inp[1] || inp[0], outL = out[0], outR = out[1] || out[0];',
+        '    if (!inL) return true;',
+        '    var ratioArr = parameters.ratio;',
+        '    var ratio = (ratioArr && ratioArr.length) ? ratioArr[0] : 1.0;',
+        '    if (Math.abs(ratio - 1.0) <= 0.015) { outL.set(inL); if (outR !== outL) outR.set(inR); return true; }',
+        '    var delta = (1.0 - ratio) / this.grain, twoPi = 6.283185307179586;',
+        '    for (var i = 0; i < inL.length; i++) {',
+        '      this.rL[this.w] = inL[i]; this.rR[this.w] = inR[i];',
+        '      var p1 = this.ph, p2 = p1 + 0.5; if (p2 >= 1.0) p2 -= 1.0;',
+        '      var o1 = p1 * this.grain, o2 = p2 * this.grain;',
+        '      var f1 = Math.floor(o1), frac1 = o1 - f1, f2 = Math.floor(o2), frac2 = o2 - f2;',
+        '      var i1a = (this.w - f1 + this.len) % this.len, i1b = (i1a - 1 + this.len) % this.len;',
+        '      var i2a = (this.w - f2 + this.len) % this.len, i2b = (i2a - 1 + this.len) % this.len;',
+        '      var s1L = this.rL[i1a] * (1.0 - frac1) + this.rL[i1b] * frac1;',
+        '      var s1R = this.rR[i1a] * (1.0 - frac1) + this.rR[i1b] * frac1;',
+        '      var s2L = this.rL[i2a] * (1.0 - frac2) + this.rL[i2b] * frac2;',
+        '      var s2R = this.rR[i2a] * (1.0 - frac2) + this.rR[i2b] * frac2;',
+        '      var w1 = 0.5 * (1.0 - Math.cos(twoPi * p1)), w2 = 0.5 * (1.0 - Math.cos(twoPi * p2));',
+        '      outL[i] = s1L * w1 + s2L * w2; outR[i] = s1R * w1 + s2R * w2;',
+        '      this.w = (this.w + 1) % this.len; this.ph += delta;',
+        '      if (this.ph >= 1.0) this.ph -= Math.floor(this.ph); else if (this.ph < 0.0) this.ph += 1.0;',
+        '    }',
+        '    return true;',
+        '  }',
+        '}',
+        'registerProcessor("musico-pitch", MusicoPitchProcessor);'
+      ].join('\n');
+      var workletBlobUrl = null;
+      function getWorkletUrl() {
+        if (!workletBlobUrl) {
+          workletBlobUrl = URL.createObjectURL(new Blob([PITCH_WORKLET_CODE], { type: 'application/javascript' }));
+        }
+        return workletBlobUrl;
+      }
+
+      function isCorsSafeForCapture(el) {
+        try {
+          var src = el.currentSrc || el.src || '';
+          if (!src) return false;
+          if (src.indexOf('blob:') === 0 || src.indexOf('data:') === 0) return true;
+          var u = new URL(src, window.location.href);
+          if (u.origin === window.location.origin) return true;
+          return el.crossOrigin === 'anonymous' || el.crossOrigin === 'use-credentials';
+        } catch (_) {
+          return false;
+        }
+      }
+
+      function createHallImpulse(ctx, seconds) {
+        var rate = ctx.sampleRate || 44100;
+        var length = Math.floor(rate * (seconds || 1.35));
+        var preDelay = Math.floor(rate * 0.018);
+        var buf = ctx.createBuffer(2, length, rate);
+        for (var ch = 0; ch < 2; ch++) {
+          var data = buf.getChannelData(ch);
+          var lp = 0;
+          for (var i = 0; i < length; i++) {
+            if (i < preDelay) { data[i] = 0; continue; }
+            var t = (i - preDelay) / Math.max(1, length - preDelay);
+            var env = Math.pow(1.0 - t, 2.2);
+            var n = Math.random() * 2.0 - 1.0;
+            lp = lp * 0.56 + n * 0.44;
+            data[i] = lp * env;
+          }
+        }
+        return buf;
+      }
+
+      function buildDspChain(ctx, sourceNode) {
+        var lowShelf = ctx.createBiquadFilter();
+        lowShelf.type = 'lowshelf';
+        lowShelf.frequency.value = 125;
+        lowShelf.Q.value = 0.72;
+
+        // 16D binaural spatial stage: dual-LFO Lissajous pan + ITD + head shadow + 9ms Haas reflections
+        var headShadow = ctx.createBiquadFilter();
+        headShadow.type = 'lowpass';
+        headShadow.frequency.value = 20000;
+        headShadow.Q.value = 0.65;
+
+        var panner = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+        var splitter = ctx.createChannelSplitter(2);
+        var merger = ctx.createChannelMerger(2);
+        var delayL = ctx.createDelay(0.05);
+        var delayR = ctx.createDelay(0.05);
+        delayL.delayTime.value = 0.0;
+        delayR.delayTime.value = 0.0;
+
+        var haasL = ctx.createDelay(0.05);
+        var haasR = ctx.createDelay(0.05);
+        haasL.delayTime.value = 0.009;
+        haasR.delayTime.value = 0.009;
+
+        var convolver = ctx.createConvolver();
+        convolver.buffer = createHallImpulse(ctx, 1.35);
+        var reverbHp = ctx.createBiquadFilter();
+        reverbHp.type = 'highpass';
+        reverbHp.frequency.value = 200;
+        reverbHp.Q.value = 0.7;
+
+        var dryGain = ctx.createGain();
+        var wetGain = ctx.createGain();
+        var compressor = ctx.createDynamicsCompressor();
+        compressor.threshold.value = -12;
+        compressor.knee.value = 12;
+        compressor.ratio.value = 4;
+        compressor.attack.value = 0.004;
+        compressor.release.value = 0.16;
+
+        // LFO bank
+        var mainLfo = ctx.createOscillator();
+        mainLfo.type = 'sine';
+        mainLfo.frequency.value = 0.14;
+        var subLfo = ctx.createOscillator();
+        subLfo.type = 'sine';
+        subLfo.frequency.value = 0.07;
+        var elevLfo = ctx.createOscillator();
+        elevLfo.type = 'sine';
+        elevLfo.frequency.value = 0.052;
+
+        var panDepth = ctx.createGain();
+        panDepth.gain.value = 0.0;
+        var panSubDepth = ctx.createGain();
+        panSubDepth.gain.value = 0.0;
+        var itdDepthL = ctx.createGain();
+        itdDepthL.gain.value = 0.0;
+        var itdDepthR = ctx.createGain();
+        itdDepthR.gain.value = 0.0;
+        var shadowDepth = ctx.createGain();
+        shadowDepth.gain.value = 0.0;
+
+        sourceNode.connect(lowShelf);
+        lowShelf.connect(headShadow);
+        headShadow.connect(splitter);
+        splitter.connect(delayL, 0);
+        splitter.connect(delayR, 1);
+        delayL.connect(merger, 0, 0);
+        delayR.connect(merger, 0, 1);
+
+        // Opposite-ear 9 ms Haas reflection for room envelopment
+        delayL.connect(haasL);
+        delayR.connect(haasR);
+        var haasSplit = ctx.createChannelMerger(2);
+        haasR.connect(haasSplit, 0, 0);
+        haasL.connect(haasSplit, 0, 1);
+        var haasOutGain = ctx.createGain();
+        haasOutGain.gain.value = 0.0;
+        haasSplit.connect(haasOutGain);
+
+        var postSpatial = panner || ctx.createGain();
+        merger.connect(postSpatial);
+        haasOutGain.connect(postSpatial);
+
+        postSpatial.connect(dryGain);
+        postSpatial.connect(reverbHp);
+        reverbHp.connect(convolver);
+        convolver.connect(wetGain);
+        dryGain.connect(compressor);
+        wetGain.connect(compressor);
+
+        mainLfo.connect(panDepth);
+        subLfo.connect(panSubDepth);
+        if (panner) {
+          panDepth.connect(panner.pan);
+          panSubDepth.connect(panner.pan);
+        }
+        mainLfo.connect(itdDepthL);
+        mainLfo.connect(itdDepthR);
+        itdDepthL.connect(delayL.delayTime);
+        itdDepthR.connect(delayR.delayTime);
+        elevLfo.connect(shadowDepth);
+        shadowDepth.connect(headShadow.frequency);
+
+        mainLfo.start();
+        subLfo.start();
+        elevLfo.start();
+
+        return {
+          ctx: ctx,
+          output: compressor,
+          lowShelf: lowShelf,
+          headShadow: headShadow,
+          pitchNode: null,
+          pitchLoading: false,
+          pitchRouted: false,
+          delayL: delayL,
+          delayR: delayR,
+          haasOutGain: haasOutGain,
+          mainLfo: mainLfo,
+          subLfo: subLfo,
+          elevLfo: elevLfo,
+          panDepth: panDepth,
+          panSubDepth: panSubDepth,
+          itdDepthL: itdDepthL,
+          itdDepthR: itdDepthR,
+          shadowDepth: shadowDepth,
+          dryGain: dryGain,
+          wetGain: wetGain
+        };
+      }
+
+      function ensurePitchNode(ctx, chain) {
+        if (!ctx || !chain || chain.pitchNode || chain.pitchLoading || !ctx.audioWorklet) return;
+        chain.pitchLoading = true;
+        ctx.audioWorklet.addModule(getWorkletUrl()).then(function () {
+          chain.pitchLoading = false;
+          chain.pitchNode = new AudioWorkletNode(ctx, 'musico-pitch');
+          applyChainParams(ctx, chain);
+        }).catch(function () {
+          chain.pitchLoading = false;
+        });
+      }
+
+      function applyChainParams(ctx, chain) {
+        var now = ctx.currentTime;
+        var b = Math.max(0, Math.min(1, state.bass));
+        var r = Math.max(0, Math.min(1, state.reverb));
+        var e = Math.max(0, Math.min(1, state.eightD));
+        var spd = Math.max(0.5, Math.min(2.0, state.eightDSpeed));
+        var sp = e > 0.001 ? Math.max(0, Math.min(1, state.eightDSpace)) : 0;
+
+        var wantPitch = state.pitchEnabled && Math.abs(state.pitch - 1.0) > 0.015;
+        if (wantPitch) ensurePitchNode(ctx, chain);
+        if (chain.pitchNode) {
+          var ratioParam = chain.pitchNode.parameters && chain.pitchNode.parameters.get('ratio');
+          if (ratioParam) ratioParam.setTargetAtTime(wantPitch ? state.pitch : 1.0, now, 0.02);
+          if (wantPitch !== chain.pitchRouted) {
+            try { chain.lowShelf.disconnect(); } catch (_) {}
+            try { chain.pitchNode.disconnect(); } catch (_) {}
+            if (wantPitch) {
+              chain.lowShelf.connect(chain.pitchNode);
+              chain.pitchNode.connect(chain.headShadow);
+              chain.pitchRouted = true;
+            } else {
+              chain.lowShelf.connect(chain.headShadow);
+              chain.pitchRouted = false;
+            }
+          }
+        }
+
+        var effBass = Math.min(1.0, b + sp * 0.14);
+        chain.lowShelf.gain.setTargetAtTime(effBass > 0.001 ? effBass * 14.0 : 0.0, now, 0.04);
+
+        var baseHz = 0.12 * spd;
+        chain.mainLfo.frequency.setTargetAtTime(baseHz, now, 0.05);
+        chain.subLfo.frequency.setTargetAtTime(baseHz * 0.5, now, 0.05);
+        chain.elevLfo.frequency.setTargetAtTime(baseHz * 0.37, now, 0.05);
+
+        if (e > 0.001) {
+          chain.panDepth.gain.setTargetAtTime(0.30 * e, now, 0.05);
+          chain.panSubDepth.gain.setTargetAtTime(0.08 * e, now, 0.05);
+          chain.delayL.delayTime.setTargetAtTime(0.00038, now, 0.04);
+          chain.delayR.delayTime.setTargetAtTime(0.00038, now, 0.04);
+          chain.itdDepthL.gain.setTargetAtTime(0.00036 * e, now, 0.04);
+          chain.itdDepthR.gain.setTargetAtTime(-0.00036 * e, now, 0.04);
+          chain.headShadow.frequency.setTargetAtTime(5200 - 1500 * e, now, 0.06);
+          chain.shadowDepth.gain.setTargetAtTime(2000 * e, now, 0.06);
+          chain.haasOutGain.gain.setTargetAtTime((0.12 + 0.22 * sp) * e, now, 0.05);
+        } else {
+          chain.panDepth.gain.setTargetAtTime(0.0, now, 0.05);
+          chain.panSubDepth.gain.setTargetAtTime(0.0, now, 0.05);
+          chain.delayL.delayTime.setTargetAtTime(0.0, now, 0.04);
+          chain.delayR.delayTime.setTargetAtTime(0.0, now, 0.04);
+          chain.itdDepthL.gain.setTargetAtTime(0.0, now, 0.04);
+          chain.itdDepthR.gain.setTargetAtTime(0.0, now, 0.04);
+          chain.headShadow.frequency.setTargetAtTime(20000, now, 0.06);
+          chain.shadowDepth.gain.setTargetAtTime(0.0, now, 0.06);
+          chain.haasOutGain.gain.setTargetAtTime(0.0, now, 0.05);
+        }
+
+        var effReverb = Math.max(r, sp * 0.42);
+        chain.dryGain.gain.setTargetAtTime(effReverb > 0.001 ? Math.max(0.60, 1.0 - effReverb * 0.18) : 1.0, now, 0.04);
+        chain.wetGain.gain.setTargetAtTime(effReverb > 0.001 ? effReverb * 0.88 : 0.0, now, 0.04);
+      }
+
+      function attachElement(el) {
+        if (!el) return;
+        trackedEls.add(el);
+        try {
+          if (Math.abs((el.playbackRate || 1.0) - state.speed) > 0.001) {
+            el.playbackRate = state.speed;
+          }
+          el.preservesPitch = state.pitchEnabled;
+          el.mozPreservesPitch = state.pitchEnabled;
+          el.webkitPreservesPitch = state.pitchEnabled;
+        } catch (_) {}
+
+        var existing = hookedMap.get(el);
+        if (existing && audioCtx) {
+          if (audioCtx.state === 'suspended') {
+            audioCtx.resume().catch(function () {});
+          }
+          applyChainParams(audioCtx, existing);
+          return;
+        }
+
+        if (!needsDsp()) return;
+        if (!isCorsSafeForCapture(el)) {
+          state.lastCorsBlocked = true;
+          return;
+        }
+
+        try {
+          var AC = window.AudioContext || window.webkitAudioContext;
+          if (!AC) return;
+          if (!audioCtx) {
+            try { audioCtx = new AC({ latencyHint: 'playback' }); } catch (_) { audioCtx = new AC(); }
+          }
+          if (audioCtx.state === 'suspended') {
+            audioCtx.resume().catch(function () {});
+          }
+          var source = audioCtx.createMediaElementSource(el);
+          var chain = buildDspChain(audioCtx, source);
+          chain.output.connect(audioCtx.destination);
+          hookedMap.set(el, chain);
+          state.lastCorsBlocked = false;
+          applyChainParams(audioCtx, chain);
+        } catch (_) {
+          state.lastCorsBlocked = true;
+        }
+      }
+
+      function scanElements() {
+        var els = document.querySelectorAll('audio, video');
+        for (var i = 0; i < els.length; i++) attachElement(els[i]);
+      }
+
+      function installObservers() {
+        if (!playHookInstalled && window.HTMLMediaElement && HTMLMediaElement.prototype.play) {
+          playHookInstalled = true;
+          var origPlay = HTMLMediaElement.prototype.play;
+          HTMLMediaElement.prototype.play = function () {
+            attachElement(this);
+            return origPlay.apply(this, arguments);
+          };
+        }
+        if (!observerStarted && window.MutationObserver && document.documentElement) {
+          observerStarted = true;
+          var obs = new MutationObserver(function () {
+            if (needsDsp()) scanElements();
+          });
+          obs.observe(document.documentElement, { childList: true, subtree: true });
+        }
+      }
+
+      function encodeWav(audioBuffer) {
+        var numChannels = Math.min(2, audioBuffer.numberOfChannels);
+        var sampleRate = audioBuffer.sampleRate;
+        var numFrames = audioBuffer.length;
+        var bytesPerSample = 2;
+        var blockAlign = numChannels * bytesPerSample;
+        var dataSize = numFrames * blockAlign;
+        var buf = new ArrayBuffer(44 + dataSize);
+        var view = new DataView(buf);
+        function writeStr(off, s) {
+          for (var i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+        }
+        writeStr(0, 'RIFF');
+        view.setUint32(4, 36 + dataSize, true);
+        writeStr(8, 'WAVE');
+        writeStr(12, 'fmt ');
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true);
+        view.setUint16(22, numChannels, true);
+        view.setUint32(24, sampleRate, true);
+        view.setUint32(28, sampleRate * blockAlign, true);
+        view.setUint16(32, blockAlign, true);
+        view.setUint16(34, 16, true);
+        writeStr(36, 'data');
+        view.setUint32(40, dataSize, true);
+
+        var chData = [];
+        for (var c = 0; c < numChannels; c++) chData.push(audioBuffer.getChannelData(c));
+        var offset = 44;
+        for (var i = 0; i < numFrames; i++) {
+          for (var ch = 0; ch < numChannels; ch++) {
+            var s = Math.max(-1, Math.min(1, chData[ch][i]));
+            view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+            offset += 2;
+          }
+        }
+        return new Blob([buf], { type: 'audio/wav' });
+      }
+
+      installObservers();
+
+      window.MusicoWebAudio = {
+        setEffects: function (bass, reverb, speed, pitch, pitchEnabled, eightD, eightDSpeed, eightDSpace) {
+          state.bass = Number(bass) || 0.0;
+          state.reverb = Number(reverb) || 0.0;
+          state.speed = Number(speed) || 1.0;
+          state.pitch = Number(pitch) || 1.0;
+          state.pitchEnabled = !!pitchEnabled;
+          state.eightD = Number(eightD) || 0.0;
+          state.eightDSpeed = Number(eightDSpeed) || 1.0;
+          state.eightDSpace = (typeof eightDSpace === 'number') ? eightDSpace : 0.75;
+          installObservers();
+          scanElements();
+          trackedEls.forEach(function (el) { attachElement(el); });
+          return !state.lastCorsBlocked;
+        },
+        isCorsBlocked: function () {
+          return !!state.lastCorsBlocked;
+        },
+        exportWithEffects: function (url, fileName, bass, reverb, speed, pitch, eightD, eightDSpeed, eightDSpace) {
+          return (async function () {
+            var AC = window.AudioContext || window.webkitAudioContext;
+            var OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+            if (!AC || !OAC || !url) return null;
+            var resp = await fetch(url, { mode: 'cors' });
+            if (!resp.ok) return null;
+            var raw = await resp.arrayBuffer();
+            var decodeCtx = new AC();
+            var decoded = await decodeCtx.decodeAudioData(raw.slice(0));
+            try { decodeCtx.close(); } catch (_) {}
+
+            var spd = Math.max(0.5, Math.min(2.0, Number(speed) || 1.0));
+            var pTarget = Math.max(0.5, Math.min(2.0, Number(pitch) || spd));
+            var pitchComp = Math.max(0.25, Math.min(4.0, pTarget / spd));
+            var eVal = Number(eightD) || 0.0;
+            var spVal = (typeof eightDSpace === 'number') ? eightDSpace : 0.75;
+            var effRev = Math.max(Number(reverb) || 0.0, eVal > 0.001 ? spVal * 0.44 : 0.0);
+            var tailSec = effRev > 0.001 ? 1.5 : 0.05;
+            var outLen = Math.ceil((decoded.duration / spd + tailSec) * decoded.sampleRate);
+            var offCtx = new OAC(2, outLen, decoded.sampleRate);
+            var src = offCtx.createBufferSource();
+            src.buffer = decoded;
+            src.playbackRate.value = spd;
+
+            var prev = {
+              bass: state.bass, reverb: state.reverb, pitchEnabled: state.pitchEnabled, pitch: state.pitch,
+              eightD: state.eightD, eightDSpeed: state.eightDSpeed, eightDSpace: state.eightDSpace
+            };
+            state.bass = Number(bass) || 0.0;
+            state.reverb = Number(reverb) || 0.0;
+            state.pitchEnabled = false;
+            state.pitch = 1.0;
+            state.eightD = eVal;
+            state.eightDSpeed = Number(eightDSpeed) || 1.0;
+            state.eightDSpace = spVal;
+            var chain = buildDspChain(offCtx, src);
+            if (Math.abs(pitchComp - 1.0) > 0.015 && offCtx.audioWorklet) {
+              try {
+                await offCtx.audioWorklet.addModule(getWorkletUrl());
+                var offPitch = new AudioWorkletNode(offCtx, 'musico-pitch');
+                var rParam = offPitch.parameters && offPitch.parameters.get('ratio');
+                if (rParam) rParam.value = pitchComp;
+                chain.lowShelf.disconnect();
+                chain.lowShelf.connect(offPitch);
+                offPitch.connect(chain.headShadow);
+              } catch (_) {}
+            }
+            chain.output.connect(offCtx.destination);
+            applyChainParams(offCtx, chain);
+            state.bass = prev.bass;
+            state.reverb = prev.reverb;
+            state.pitchEnabled = prev.pitchEnabled;
+            state.pitch = prev.pitch;
+            state.eightD = prev.eightD;
+            state.eightDSpeed = prev.eightDSpeed;
+            state.eightDSpace = prev.eightDSpace;
+
+            src.start(0);
+            var rendered = await offCtx.startRendering();
+            var blob = encodeWav(rendered);
+            var a = document.createElement('a');
+            var dlUrl = URL.createObjectURL(blob);
+            a.href = dlUrl;
+            a.download = fileName || 'musico_16d_export.wav';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            setTimeout(function () { URL.revokeObjectURL(dlUrl); }, 5000);
+            return a.download;
+          })().catch(function () { return null; });
+        }
+      };
+    })();
+  </script>
   <script src="flutter_bootstrap.js" async></script>
 </body>
 </html>

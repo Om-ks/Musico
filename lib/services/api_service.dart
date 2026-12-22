@@ -861,8 +861,15 @@ class ApiService {
   // Tier 2: Public Piped API instances (~300-800ms server-side resolution).
   // Tier 3: youtube_explode_dart client-side cipher resolution.
   static Future<List<String>> _getYoutubeStreamUrls(String videoId) async {
-    // Special handling for Flutter Web: browser CORS restrictions require using audio proxy mirrors.
-    if (kIsWeb) {
+    final isLocalWebProxy = kIsWeb &&
+        (Uri.base.host == 'localhost' || Uri.base.host == '127.0.0.1');
+    String wrapWebUrl(String url) {
+      if (!isLocalWebProxy || url.contains('/proxy?url=')) return url;
+      return '${Uri.base.origin}/proxy?url=${Uri.encodeComponent(url)}';
+    }
+
+    // Special handling for hosted Flutter Web without a local proxy: fallback to public mirrors.
+    if (kIsWeb && !isLocalWebProxy) {
       debugPrint('Web mode: using CORS audio proxy for $videoId');
       return [
         'https://inv.tux.pizza/latest_version?id=$videoId&itag=140',
@@ -870,12 +877,31 @@ class ApiService {
         'https://vid.puffyan.us/latest_version?id=$videoId&itag=140',
       ];
     }
+    if (isLocalWebProxy) {
+      try {
+        final res = await _http
+            .get(Uri.parse('/yt-stream?id=${Uri.encodeQueryComponent(videoId)}'))
+            .timeout(const Duration(seconds: 12));
+        if (res.statusCode == 200) {
+          final data = jsonDecode(res.body) as Map<String, dynamic>;
+          final rawUrls = (data['urls'] as List<dynamic>? ?? const [])
+              .whereType<String>()
+              .where((u) => u.isNotEmpty)
+              .map(wrapWebUrl)
+              .toList();
+          if (rawUrls.isNotEmpty) return rawUrls;
+        }
+      } catch (e) {
+        debugPrint('Local web yt-stream resolver failed: $e');
+      }
+      return [];
+    }
     try {
       await _ensureYtInitialized();
       final response = await YtFlutterMusicapi().getAudioUrlFlexible(videoId: videoId);
 
       if (response.success && response.data != null && response.data!.audioUrl != null && response.data!.audioUrl!.isNotEmpty) {
-        return [response.data!.audioUrl!];
+        return [wrapWebUrl(response.data!.audioUrl!)];
       }
     } catch (e) {
       debugPrint('YtFlutterMusicapi getAudioUrlFlexible failed: $e');
@@ -910,7 +936,7 @@ class ApiService {
         });
 
         for (final stream in audioOnly) {
-          final url = stream.url.toString();
+          final url = wrapWebUrl(stream.url.toString());
           if (url.isNotEmpty && !urls.contains(url)) urls.add(url);
         }
       }

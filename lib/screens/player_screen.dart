@@ -586,7 +586,7 @@ class _PlayerScreenState extends State<PlayerScreen>
                         title: const Text('Download Option',
                             style: TextStyle(color: Colors.white)),
                         content: const Text(
-                            'Do you want to download the normal version or apply current audio effects (Slowed, Bass, Reverb, Pitch)?',
+                            'Do you want to download the normal version or apply current audio effects (Slowed, Bass, Reverb, Pitch, 8D)?',
                             style: TextStyle(color: Colors.white70)),
                         actions: [
                           TextButton(
@@ -1459,6 +1459,45 @@ class _PlayerScreenState extends State<PlayerScreen>
             color: const Color(0xFF6EF3E9),
             onChanged: provider.pitchEnabled ? provider.setPitch : null,
           ),
+          // Toggle switch for 8D Audio (sliders appear only when enabled)
+          _effectSwitch(
+            label: '8D Audio',
+            value: provider.eightDEnabled,
+            onChanged: provider.setEightDEnabled,
+          ),
+          if (provider.eightDEnabled) ...[
+            // 8D surround orbit depth slider (auto-snaps to 80%)
+            _slider(
+              label: '8D Depth',
+              value: provider.eightDDepth,
+              min: 0.0,
+              max: 1.0,
+              display: '${(provider.eightDDepth * 100).toInt()}%',
+              color: const Color(0xFFC084FC),
+              onChanged: provider.setEightDDepth,
+            ),
+            // 8D orbit shift time slider (0.5x = 16.7s slow drift, 1.0x = 8.3s smooth concert orbit, 2.0x = 4.2s fast)
+            _slider(
+              label: '8D Shift Time',
+              value: provider.eightDSpeed,
+              min: 0.5,
+              max: 2.0,
+              display:
+                  '${(1.0 / (0.12 * provider.eightDSpeed)).toStringAsFixed(1)}s',
+              color: const Color(0xFFF472B6),
+              onChanged: provider.setEightDSpeed,
+            ),
+            // Concert Space slider (live arena early reflections + damped hall + stage warmth)
+            _slider(
+              label: 'Concert Space',
+              value: provider.eightDSpace,
+              min: 0.0,
+              max: 1.0,
+              display: '${(provider.eightDSpace * 100).toInt()}%',
+              color: const Color(0xFF38BDF8),
+              onChanged: provider.setEightDSpace,
+            ),
+          ],
           // Reset button to revert all audio effects back to neutral defaults
           Align(
             alignment: Alignment.centerRight,
@@ -1468,6 +1507,10 @@ class _PlayerScreenState extends State<PlayerScreen>
                 provider.setBass(0.0);
                 provider.setReverb(0.0);
                 provider.setPitchEnabled(false);
+                provider.setEightDEnabled(false);
+                provider.setEightDDepth(0.80);
+                provider.setEightDSpeed(1.0);
+                provider.setEightDSpace(0.75);
               },
               child: const Text('Reset All',
                   style: TextStyle(color: Colors.white38, fontSize: 12)),
